@@ -1,0 +1,27 @@
+{
+  "name": "macro-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "update-corp-codes": "tsx scripts/update-corp-codes.ts"
+  },
+  "dependencies": {
+    "fflate": "^0.8.2",
+    "mcp-handler": "^1.1.0",
+    "next": "^16.2.1",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^25.5.0",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "fast-xml-parser": "^5.5.9",
+    "tsx": "^4.21.0",
+    "typescript": "^6.0.2"
+  }
+}
