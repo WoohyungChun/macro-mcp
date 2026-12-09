@@ -17,7 +17,7 @@ export default function Home() {
         <li>macro_dashboard: 한미 핵심 지표 한 번에 보기</li>
         <li>ecos_key_statistics, ecos_preset, ecos_search_tables, ecos_list_items, ecos_get_series, ecos_word</li>
         <li>fred_search, fred_get_series</li>
-        <li>krx_stock_history, krx_risk_compare, krx_market_snapshot: 주가와 리스크 지표</li>
+        <li>krx_stock_history, krx_risk_compare, krx_market_snapshot, krx_daily_closes: 주가와 리스크 지표</li>
         <li>macro_key_status: 키 연결 확인</li>
       </ul>
     </main>

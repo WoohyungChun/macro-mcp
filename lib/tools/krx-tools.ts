@@ -59,7 +59,7 @@ async function resolveIssue(key: string, query: string, market?: KrxMarket): Pro
 
 async function history(key: string, issue: Resolved, days: number): Promise<Bar[]> {
   // Fetch extra weekdays to cover holidays.
-  const dates = recentWeekdays(Math.ceil(days * 1.12) + 3);
+  const dates = recentWeekdays(Math.ceil((days + 1) * 1.12) + 3);
   const perDay = await mapLimit(dates, 8, async (d) => {
     const rows = await krxDaily(key, issue.market, d);
     const r = rows.find((x) => x.ISU_CD === issue.code);
@@ -77,7 +77,8 @@ async function history(key: string, issue: Resolved, days: number): Promise<Bar[
       shares: num(r.LIST_SHRS),
     } as Bar;
   });
-  return perDay.filter((b): b is Bar => b !== null).sort((a, b) => a.date.localeCompare(b.date)).slice(-days);
+  // One extra bar so an N-day return over N trading days has its starting close.
+  return perDay.filter((b): b is Bar => b !== null).sort((a, b) => a.date.localeCompare(b.date)).slice(-(days + 1));
 }
 
 function returns(bars: Bar[]): number[] {
@@ -159,7 +160,76 @@ function alignedReturns(a: Bar[], b: Bar[]): [number[], number[]] {
   return [ra, rb];
 }
 
+function weekdaysBetween(start: string, end: string): string[] {
+  const toUtc = (s: string) => Date.UTC(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8));
+  const out: string[] = [];
+  for (let t = toUtc(start); t <= toUtc(end); t += 86400000) {
+    const d = new Date(t);
+    const wd = d.getUTCDay();
+    if (wd === 0 || wd === 6) continue;
+    out.push(`${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, "0")}${String(d.getUTCDate()).padStart(2, "0")}`);
+  }
+  return out;
+}
+
 export function registerKrxTools(server: McpServer) {
+  server.registerTool(
+    "krx_daily_closes",
+    {
+      title: "여러 종목 일별 종가 표 (KRX, 백테스트용)",
+      description: `Daily closing prices for many stocks of ONE market over a date range, as a compact CSV
+(one row per trading day, one column per stock code). Meant for backtests and custom analysis.
+Holidays (no data) are skipped; a blank cell means the stock had no trade or was not listed that day.
+Args:
+  - market: KOSPI or KOSDAQ (call once per market)
+  - codes: 6-character stock codes (digits, or digits and capital letters for newer listings such as 0126Z0), up to 60
+  - start, end: YYYYMMDD; at most 80 weekdays per call (split longer periods)
+  - field (optional): close (default) or mktcap (market cap in KRW)`,
+      inputSchema: {
+        market: marketArg,
+        codes: z.array(z.string().regex(/^[0-9A-Z]{6}$/)).min(1).max(60),
+        start: z.string().regex(/^\d{8}$/),
+        end: z.string().regex(/^\d{8}$/),
+        field: z.enum(["close", "mktcap"]).default("close"),
+        api_key: keyArg,
+      },
+      annotations: RO,
+    },
+    async ({ market, codes, start, end, field, api_key }) => {
+      try {
+        const key = resolveKrxKey(api_key);
+        if (start > end) return textResult("start가 end보다 늦습니다.");
+        const dates = weekdaysBetween(start, end);
+        if (dates.length > 80) {
+          return textResult(`요청 기간이 평일 ${dates.length}일입니다. 한 번에 80일 이내로 나눠서 요청해 주세요.`);
+        }
+        const perDay = await mapLimit(dates, 10, async (d) => ({ d, rows: await krxDaily(key, market, d) }));
+        const lines = [["date", ...codes].join(",")];
+        let tradingDays = 0;
+        const missing = new Set(codes);
+        for (const { d, rows } of perDay) {
+          if (!rows.length) continue;
+          tradingDays++;
+          const map = new Map(rows.map((r) => [r.ISU_CD, r]));
+          const cells = codes.map((c) => {
+            const r = map.get(c);
+            if (!r) return "";
+            missing.delete(c);
+            const v = num(field === "mktcap" ? r.MKTCAP : r.TDD_CLSPRC);
+            return Number.isFinite(v) && v > 0 ? String(Math.round(v)) : "";
+          });
+          lines.push([d, ...cells].join(","));
+        }
+        const note = missing.size ? `\n\n${market}에서 찾지 못한 코드: ${[...missing].join(", ")}` : "";
+        return textResult(
+          `## ${market} 일별 ${field === "mktcap" ? "시가총액" : "종가"} (${start}~${end}, 거래일 ${tradingDays}일)\n\n\`\`\`csv\n${lines.join("\n")}\n\`\`\`${note}\n\n출처: 한국거래소 KRX Open API`
+        );
+      } catch (e) {
+        return errorResult(e);
+      }
+    }
+  );
+
   server.registerTool(
     "krx_stock_history",
     {
@@ -193,7 +263,7 @@ Args:
             ["기준일 종가", `${won(m.last.close)}원 (${m.last.date})`],
             ["시가총액", jo(m.last.mktcap)],
             ["수익률 5일 / 20일 / 60일", `${pct(m.r5)} / ${pct(m.r20)} / ${pct(m.r60)}`],
-            [`기간 수익률 (${bars.length}거래일)`, pct(m.rAll)],
+            [`기간 수익률 (${bars.length - 1}거래일)`, pct(m.rAll)],
             ["연환산 변동성 20일 / 60일", `${m.vol20.toFixed(1)}% / ${Number.isFinite(m.vol60) ? m.vol60.toFixed(1) + "%" : "-"}`],
             ["일간 변동성(20일, 1σ)", `${m.dailyVol20.toFixed(2)}%`],
             ["기간 최고 종가 대비", `${pct(m.fromHigh)} (최고 ${won(m.high)}원)`],

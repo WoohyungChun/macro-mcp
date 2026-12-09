@@ -24,6 +24,7 @@ https://<your-project>.vercel.app/api/mcp?ecos_key=ECOS_KEY&fred_key=FRED_KEY&kr
 | `fred_search`, `fred_get_series` | FRED 80만 개 시계열 검색과 조회 (units=pc1 → 전년비) |
 | `krx_stock_history` | 종목 일별 주가와 리스크 지표(수익률, 변동성, 고점 대비, MDD, 거래대금) |
 | `krx_risk_compare` | 여러 종목 변동성·낙폭 비교와 수익률 상관계수 |
+| `krx_daily_closes` | 여러 종목 일별 종가(또는 시가총액) CSV 표 — 백테스트용, 한 번에 평일 80일·60종목 |
 | `krx_market_snapshot` | 코스피·코스닥 상승률/하락률/거래대금/시총 순위 |
 | `macro_key_status` | 키 연결 확인 |
 
