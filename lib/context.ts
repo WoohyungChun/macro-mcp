@@ -6,13 +6,18 @@ import { AsyncLocalStorage } from "node:async_hooks";
 interface RequestKeys {
   ecosKey?: string;
   fredKey?: string;
+  krxKey?: string;
 }
 
 const requestContext = new AsyncLocalStorage<RequestKeys>();
 
 export function runWithRequestKeys<T>(keys: RequestKeys, fn: () => T): T {
   return requestContext.run(
-    { ecosKey: keys.ecosKey || undefined, fredKey: keys.fredKey || undefined },
+    {
+      ecosKey: keys.ecosKey || undefined,
+      fredKey: keys.fredKey || undefined,
+      krxKey: keys.krxKey || undefined,
+    },
     fn
   );
 }
@@ -37,10 +42,21 @@ export function resolveFredKey(toolKey?: string): string {
   return key;
 }
 
-export function keyStatus(): { ecos: boolean; fred: boolean } {
+export function resolveKrxKey(toolKey?: string): string {
+  const key = toolKey || requestContext.getStore()?.krxKey || process.env.KRX_API_KEY;
+  if (!key) {
+    throw new Error(
+      "KRX API 키가 없습니다. openapi.krx.co.kr 에서 발급받은 인증키를 커넥터 URL에 &krx_key=발급키 로 붙이세요. / KRX API key missing: append krx_key=YOUR_KEY to the connector URL."
+    );
+  }
+  return key;
+}
+
+export function keyStatus(): { ecos: boolean; fred: boolean; krx: boolean } {
   const store = requestContext.getStore();
   return {
     ecos: !!(store?.ecosKey || process.env.ECOS_API_KEY),
     fred: !!(store?.fredKey || process.env.FRED_API_KEY),
+    krx: !!(store?.krxKey || process.env.KRX_API_KEY),
   };
 }

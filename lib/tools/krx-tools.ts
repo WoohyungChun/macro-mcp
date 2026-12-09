@@ -1,0 +1,308 @@
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import { resolveKrxKey } from "@/lib/context";
+import { errorResult, mdTable, textResult } from "@/lib/http";
+import {
+  findIssue,
+  krxDaily,
+  latestTradingDay,
+  mapLimit,
+  num,
+  recentWeekdays,
+  type KrxMarket,
+  type KrxRow,
+} from "@/lib/krx";
+
+const RO = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
+const keyArg = z.string().optional().describe("Optional: KRX API key (normally taken from the connector URL)");
+const marketArg = z.enum(["KOSPI", "KOSDAQ"]);
+
+interface Bar {
+  date: string;
+  close: number;
+  open: number;
+  high: number;
+  low: number;
+  value: number;
+  mktcap: number;
+  shares: number;
+}
+
+interface Resolved {
+  market: KrxMarket;
+  code: string;
+  name: string;
+}
+
+const won = (n: number) => (Number.isFinite(n) ? Math.round(n).toLocaleString("ko-KR") : "-");
+const eok = (n: number) => (Number.isFinite(n) ? `${Math.round(n / 1e8).toLocaleString("ko-KR")}억` : "-");
+const jo = (n: number) => (Number.isFinite(n) ? `${(n / 1e12).toFixed(1)}조` : "-");
+const pct = (n: number, d = 1) => (Number.isFinite(n) ? `${n >= 0 ? "+" : ""}${n.toFixed(d)}%` : "-");
+
+async function resolveIssue(key: string, query: string, market?: KrxMarket): Promise<Resolved> {
+  const markets: KrxMarket[] = market ? [market] : ["KOSPI", "KOSDAQ"];
+  const candidates: { m: KrxMarket; r: KrxRow }[] = [];
+  for (const m of markets) {
+    const { rows } = await latestTradingDay(key, m);
+    for (const r of findIssue(rows, query)) candidates.push({ m, r });
+    if (candidates.some((c) => c.r.ISU_CD === query.trim() || c.r.ISU_NM === query.trim())) break;
+  }
+  if (!candidates.length) throw new Error(`'${query}' 종목을 찾지 못했습니다. 정확한 종목명이나 6자리 종목코드를 넣어 주세요.`);
+  const exact = candidates.find((c) => c.r.ISU_CD === query.trim() || c.r.ISU_NM === query.trim());
+  if (!exact && candidates.length > 1) {
+    const list = candidates.slice(0, 10).map((c) => `${c.r.ISU_NM}(${c.r.ISU_CD}, ${c.m})`).join(", ");
+    throw new Error(`'${query}'에 해당하는 종목이 여러 개입니다: ${list}. 정확한 이름이나 코드로 다시 요청해 주세요.`);
+  }
+  const pick = exact ?? candidates[0];
+  return { market: pick.m, code: pick.r.ISU_CD, name: pick.r.ISU_NM };
+}
+
+async function history(key: string, issue: Resolved, days: number): Promise<Bar[]> {
+  // Fetch extra weekdays to cover holidays.
+  const dates = recentWeekdays(Math.ceil(days * 1.12) + 3);
+  const perDay = await mapLimit(dates, 8, async (d) => {
+    const rows = await krxDaily(key, issue.market, d);
+    const r = rows.find((x) => x.ISU_CD === issue.code);
+    if (!r) return null;
+    const close = num(r.TDD_CLSPRC);
+    if (!Number.isFinite(close) || close <= 0) return null;
+    return {
+      date: d,
+      close,
+      open: num(r.TDD_OPNPRC),
+      high: num(r.TDD_HGPRC),
+      low: num(r.TDD_LWPRC),
+      value: num(r.ACC_TRDVAL),
+      mktcap: num(r.MKTCAP),
+      shares: num(r.LIST_SHRS),
+    } as Bar;
+  });
+  return perDay.filter((b): b is Bar => b !== null).sort((a, b) => a.date.localeCompare(b.date)).slice(-days);
+}
+
+function returns(bars: Bar[]): number[] {
+  const out: number[] = [];
+  for (let i = 1; i < bars.length; i++) out.push(Math.log(bars[i].close / bars[i - 1].close));
+  return out;
+}
+
+function stdev(xs: number[]): number {
+  if (xs.length < 2) return NaN;
+  const m = xs.reduce((a, b) => a + b, 0) / xs.length;
+  return Math.sqrt(xs.reduce((a, b) => a + (b - m) ** 2, 0) / (xs.length - 1));
+}
+
+function metrics(bars: Bar[]) {
+  const last = bars[bars.length - 1];
+  const ret = (n: number) => (bars.length > n ? (last.close / bars[bars.length - 1 - n].close - 1) * 100 : NaN);
+  const r = returns(bars);
+  const vol = (n: number) => (r.length >= Math.min(n, 10) ? stdev(r.slice(-n)) * Math.sqrt(252) * 100 : NaN);
+  let peak = -Infinity;
+  let mdd = 0;
+  for (const b of bars) {
+    peak = Math.max(peak, b.close);
+    mdd = Math.min(mdd, (b.close / peak - 1) * 100);
+  }
+  const high = Math.max(...bars.map((b) => b.close));
+  const ranges: number[] = [];
+  for (let i = Math.max(1, bars.length - 20); i < bars.length; i++) {
+    const b = bars[i];
+    if (Number.isFinite(b.high) && Number.isFinite(b.low)) ranges.push(((b.high - b.low) / bars[i - 1].close) * 100);
+  }
+  const vals = bars.slice(-20).map((b) => b.value).filter(Number.isFinite);
+  return {
+    last,
+    r5: ret(5),
+    r20: ret(20),
+    r60: ret(60),
+    rAll: (last.close / bars[0].close - 1) * 100,
+    vol20: vol(20),
+    vol60: vol(60),
+    dailyVol20: stdev(r.slice(-20)) * 100,
+    fromHigh: (last.close / high - 1) * 100,
+    high,
+    mdd,
+    avgRange20: ranges.length ? ranges.reduce((a, b) => a + b, 0) / ranges.length : NaN,
+    avgValue20: vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : NaN,
+    returns: r,
+  };
+}
+
+function corr(a: number[], b: number[]): number {
+  const n = Math.min(a.length, b.length);
+  if (n < 10) return NaN;
+  const x = a.slice(-n);
+  const y = b.slice(-n);
+  const mx = x.reduce((s, v) => s + v, 0) / n;
+  const my = y.reduce((s, v) => s + v, 0) / n;
+  let sxy = 0;
+  let sx = 0;
+  let sy = 0;
+  for (let i = 0; i < n; i++) {
+    sxy += (x[i] - mx) * (y[i] - my);
+    sx += (x[i] - mx) ** 2;
+    sy += (y[i] - my) ** 2;
+  }
+  return sxy / Math.sqrt(sx * sy);
+}
+
+// Align two bar series on common dates before computing correlation.
+function alignedReturns(a: Bar[], b: Bar[]): [number[], number[]] {
+  const bm = new Map(b.map((x) => [x.date, x.close]));
+  const common = a.filter((x) => bm.has(x.date));
+  const ra: number[] = [];
+  const rb: number[] = [];
+  for (let i = 1; i < common.length; i++) {
+    ra.push(Math.log(common[i].close / common[i - 1].close));
+    rb.push(Math.log((bm.get(common[i].date) as number) / (bm.get(common[i - 1].date) as number)));
+  }
+  return [ra, rb];
+}
+
+export function registerKrxTools(server: McpServer) {
+  server.registerTool(
+    "krx_stock_history",
+    {
+      title: "종목 일별 주가와 리스크 지표 (KRX)",
+      description: `Daily OHLC prices for one KOSPI/KOSDAQ stock from the Korea Exchange, plus risk metrics for a risk manager:
+returns (5/20/60 trading days), annualized volatility (20/60d), drawdown from the period high, max drawdown,
+average daily range, average traded value, market cap.
+Data is end-of-day and published on the next business day (no intraday prices).
+Args:
+  - query: stock name (e.g. "SK하이닉스") or 6-digit code (e.g. "000660")
+  - days: trading days of history (default 60, max 250). Larger values take longer.
+  - market (optional): KOSPI or KOSDAQ; searched automatically if omitted`,
+      inputSchema: {
+        query: z.string().min(1),
+        days: z.number().int().min(5).max(250).default(60),
+        market: marketArg.optional(),
+        api_key: keyArg,
+      },
+      annotations: RO,
+    },
+    async ({ query, days, market, api_key }) => {
+      try {
+        const key = resolveKrxKey(api_key);
+        const issue = await resolveIssue(key, query, market);
+        const bars = await history(key, issue, days);
+        if (bars.length < 2) return textResult(`${issue.name}: 시세 데이터를 충분히 찾지 못했습니다.`);
+        const m = metrics(bars);
+        const summary = mdTable(
+          ["항목", "값"],
+          [
+            ["기준일 종가", `${won(m.last.close)}원 (${m.last.date})`],
+            ["시가총액", jo(m.last.mktcap)],
+            ["수익률 5일 / 20일 / 60일", `${pct(m.r5)} / ${pct(m.r20)} / ${pct(m.r60)}`],
+            [`기간 수익률 (${bars.length}거래일)`, pct(m.rAll)],
+            ["연환산 변동성 20일 / 60일", `${m.vol20.toFixed(1)}% / ${Number.isFinite(m.vol60) ? m.vol60.toFixed(1) + "%" : "-"}`],
+            ["일간 변동성(20일, 1σ)", `${m.dailyVol20.toFixed(2)}%`],
+            ["기간 최고 종가 대비", `${pct(m.fromHigh)} (최고 ${won(m.high)}원)`],
+            ["기간 최대낙폭(MDD)", pct(m.mdd)],
+            ["평균 일중 진폭(20일)", `${m.avgRange20.toFixed(2)}%`],
+            ["평균 거래대금(20일)", eok(m.avgValue20)],
+          ]
+        );
+        const recent = bars.slice(-15).reverse();
+        const table = mdTable(
+          ["날짜", "종가", "등락", "고가", "저가", "거래대금"],
+          recent.map((b, i) => {
+            const prev = recent[i + 1] ?? bars[bars.length - 16];
+            return [b.date, won(b.close), prev ? pct((b.close / prev.close - 1) * 100, 2) : null, won(b.high), won(b.low), eok(b.value)];
+          })
+        );
+        return textResult(
+          `## ${issue.name} (${issue.code}, ${issue.market}) 주가와 리스크 지표\n\n${summary}\n\n### 최근 15거래일\n${table}\n\n출처: 한국거래소 KRX Open API (일별 종가, 다음 영업일 공개)`
+        );
+      } catch (e) {
+        return errorResult(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "krx_risk_compare",
+    {
+      title: "여러 종목 리스크 비교와 상관관계 (KRX)",
+      description: `Compare 2–6 KOSPI/KOSDAQ stocks on volatility, drawdown and returns over the same window,
+and show the correlation matrix of their daily returns (for concentration / diversification checks).
+Args:
+  - queries: stock names or 6-digit codes
+  - days: trading days (default 60, max 120)`,
+      inputSchema: {
+        queries: z.array(z.string().min(1)).min(2).max(6),
+        days: z.number().int().min(20).max(120).default(60),
+        api_key: keyArg,
+      },
+      annotations: RO,
+    },
+    async ({ queries, days, api_key }) => {
+      try {
+        const key = resolveKrxKey(api_key);
+        const issues: Resolved[] = [];
+        for (const q of queries) issues.push(await resolveIssue(key, q));
+        const series = await Promise.all(issues.map((i) => history(key, i, days)));
+        const rows = issues.map((iss, k) => {
+          const bars = series[k];
+          if (bars.length < 5) return [iss.name, "데이터 부족", null, null, null, null];
+          const m = metrics(bars);
+          return [iss.name, won(m.last.close), pct(m.rAll), `${m.vol20.toFixed(1)}%`, pct(m.fromHigh), pct(m.mdd)];
+        });
+        const t1 = mdTable(["종목", "종가", `수익률(${days}일)`, "변동성(20일, 연)", "고점 대비", "MDD"], rows);
+        const names = issues.map((i) => i.name);
+        const cm = issues.map((_, a) =>
+          issues.map((_, b) => {
+            if (a === b) return "1.00";
+            const [ra, rb] = alignedReturns(series[a], series[b]);
+            const c = corr(ra, rb);
+            return Number.isFinite(c) ? c.toFixed(2) : "-";
+          })
+        );
+        const t2 = mdTable(["", ...names], cm.map((row, i) => [names[i], ...row]));
+        return textResult(
+          `## 리스크 비교 (${days}거래일)\n\n${t1}\n\n### 일간 수익률 상관계수\n${t2}\n\n0.85 이상이면 사실상 같은 방향으로 움직이는 종목입니다.\n출처: 한국거래소 KRX Open API`
+        );
+      } catch (e) {
+        return errorResult(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "krx_market_snapshot",
+    {
+      title: "시장 일별 순위 (KRX)",
+      description: `One trading day across KOSPI or KOSDAQ, ranked: top gainers, top losers, largest traded value, or largest market cap.
+Args:
+  - market: KOSPI or KOSDAQ
+  - sort: up | down | value | mktcap
+  - date (optional, YYYYMMDD): defaults to the latest published trading day
+  - limit (default 20)`,
+      inputSchema: {
+        market: marketArg,
+        sort: z.enum(["up", "down", "value", "mktcap"]).default("value"),
+        date: z.string().regex(/^\d{8}$/).optional(),
+        limit: z.number().int().min(5).max(50).default(20),
+        api_key: keyArg,
+      },
+      annotations: RO,
+    },
+    async ({ market, sort, date, limit, api_key }) => {
+      try {
+        const key = resolveKrxKey(api_key);
+        const { date: d, rows } = await latestTradingDay(key, market, date);
+        if (!rows.length) return textResult(`${market} ${d}: 데이터가 없습니다 (휴장일이거나 아직 공개 전).`);
+        const k = (r: KrxRow) =>
+          sort === "up" ? num(r.FLUC_RT) : sort === "down" ? -num(r.FLUC_RT) : sort === "value" ? num(r.ACC_TRDVAL) : num(r.MKTCAP);
+        const sorted = rows.filter((r) => Number.isFinite(k(r))).sort((a, b) => k(b) - k(a)).slice(0, limit);
+        const label = { up: "상승률 상위", down: "하락률 상위", value: "거래대금 상위", mktcap: "시가총액 상위" }[sort];
+        const table = mdTable(
+          ["종목", "코드", "종가", "등락률", "거래대금", "시가총액"],
+          sorted.map((r) => [r.ISU_NM, r.ISU_CD, won(num(r.TDD_CLSPRC)), pct(num(r.FLUC_RT), 2), eok(num(r.ACC_TRDVAL)), jo(num(r.MKTCAP))])
+        );
+        return textResult(`## ${market} ${label} (${d})\n\n${table}\n\n출처: 한국거래소 KRX Open API`);
+      } catch (e) {
+        return errorResult(e);
+      }
+    }
+  );
+}

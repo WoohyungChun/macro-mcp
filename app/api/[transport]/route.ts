@@ -23,6 +23,7 @@ async function handler(req: Request) {
     {
       ecosKey: url.searchParams.get("ecos_key") ?? undefined,
       fredKey: url.searchParams.get("fred_key") ?? undefined,
+      krxKey: url.searchParams.get("krx_key") ?? undefined,
     },
     () => mcpHandler(req)
   );
