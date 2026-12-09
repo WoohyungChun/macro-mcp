@@ -1,0 +1,146 @@
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import { resolveDartKey, resolveEcosKey, resolveFredKey, resolveKrxKey } from "@/lib/context";
+import { errorResult, mdTable, textResult } from "@/lib/http";
+import { attribution, runBacktest, stats, type EngineResult } from "@/lib/backtest/engine";
+import { buildInput, sectorLabel } from "@/lib/backtest/data";
+
+const ymd = z.string().regex(/^\d{8}$/);
+const csv = (v: unknown) => {
+  const s = v === null || v === undefined ? "" : String(v);
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+const won = (x: number) => Math.round(x).toLocaleString("ko-KR");
+
+export function registerBacktestTools(server: McpServer) {
+  server.registerTool(
+    "fund_backtest",
+    {
+      title: "퀄리티 롱온리 펀드 백테스트 (서버 계산)",
+      description: [
+        "Runs the long-only quality fund backtest entirely on the server over a wide universe",
+        "(default: top 200 KOSPI + top 150 KOSDAQ common stocks by market cap on each universe date,",
+        "an approximation of KOSPI200 / KOSDAQ150). Rules: holding companies excluded; losses, debt ratio",
+        ">200%, revenue <1,000억 excluded; quality score (max 60, percentile of ROE 30%, OPM 25%, low debt 15%,",
+        "revenue growth 15%, operating-profit growth 15%) + trend (60-day drawdown: within -15% → 20, -30% → 10)",
+        "+ filings (90 days: rights issue/CB/BW/EB -15 once, lawsuit -5, largest-shareholder change -10,",
+        "buyback/cancellation +5 each up to +10); total ≥45, up to 10 names, skip correlation ≥0.85;",
+        "inverse 20-day volatility weights, 20% name cap, 30% sector cap (KSIC 3-digit from DART);",
+        "macro signals set equity exposure 90/75/55%; -15% stop, NAV -10% halves every holding;",
+        "weekly rebalance on the first trading day of each week at the prior close, 2%p band; costs 0.1%/0.2%.",
+        "Needs krx_key, dart_key, ecos_key and fred_key in the connector URL. Takes 1–4 minutes. Paper trading only.",
+      ].join(" "),
+      inputSchema: {
+        start: ymd.default("20260102").describe("Base date (trading day): NAV is 1억 at this close"),
+        end: ymd.default("20261130").describe("Last date"),
+        universe_dates: z.array(ymd).min(1).max(6).default(["20260102", "20260630"]).describe("Trading days on which the universe is re-ranked by market cap; each applies from the next day"),
+        kospi_n: z.number().int().min(10).max(400).default(200),
+        kosdaq_n: z.number().int().min(0).max(300).default(150),
+        variants: z.boolean().default(true).describe("Also rerun without stop rules / without the correlation filter"),
+        detail: z.enum(["summary", "full"]).default("full").describe("full adds daily NAV, all trades and weekly decisions as CSV"),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail }) => {
+      try {
+        const keys = { krx: resolveKrxKey(), dart: resolveDartKey(), ecos: resolveEcosKey(), fred: resolveFredKey() };
+        const { input, report } = await buildInput(keys, { start, end, universeDates: universe_dates, kospiN: kospi_n, kosdaqN: kosdaq_n });
+        const t = Date.now();
+        const base = runBacktest(input);
+        const runs: [string, EngineResult][] = [["규칙 그대로", base]];
+        if (variants) {
+          runs.push(["손절·NAV규칙 끔", runBacktest(input, { noStop: true })]);
+          runs.push(["상관필터 끔", runBacktest(input, { noCorr: true })]);
+          runs.push(["둘 다 끔", runBacktest(input, { noStop: true, noCorr: true })]);
+        }
+        report.timings.engine = Math.round((Date.now() - t) / 100) / 10;
+
+        const nav = base.nav;
+        const ks = stats(nav.map((x) => x.kospi));
+        const out: string[] = [];
+        const last = nav[nav.length - 1];
+        out.push(`## 펀드 백테스트 ${start} ~ ${last.date} (유니버스 KOSPI 상위 ${kospi_n} + KOSDAQ 상위 ${kosdaq_n}, 시총 근사)`);
+        out.push(
+          mdTable(
+            ["설정", "수익률 %", "MDD %", "변동성 %", "샤프", "최종 NAV", "거래"],
+            [
+              ...runs.map(([k, r]) => {
+                const s = stats(r.nav.map((x) => x.nav));
+                return [k, s.ret, s.mdd, s.vol, s.sharpe, won(r.nav[r.nav.length - 1].nav), r.trades.length];
+              }),
+              ["KOSPI", ks.ret, ks.mdd, ks.vol, ks.sharpe, "-", "-"],
+            ]
+          )
+        );
+        const inv = nav.slice(1).map((x) => 1 - x.cash / x.nav);
+        const sells = base.trades.filter((x) => x.side === "매도").reduce((a, x) => a + x.amount, 0);
+        const buys = base.trades.filter((x) => x.side === "매수").reduce((a, x) => a + x.amount, 0);
+        const avgNav = nav.reduce((a, x) => a + x.nav, 0) / nav.length;
+        out.push(
+          `평균 투자비중 ${((inv.reduce((a, b) => a + b, 0) / inv.length) * 100).toFixed(1)}% · 손절 ${base.trades.filter((x) => x.reason.startsWith("손절")).length}건 · NAV 규칙 ${new Set(base.trades.filter((x) => x.reason.startsWith("NAV")).map((x) => x.date)).size}회 · 회전율 ${(sells / avgNav).toFixed(1)}배 · 비용 ${won(buys * 0.001 + sells * 0.002)}원`
+        );
+
+        out.push(`\n### 월별 수익률 (%)`);
+        const monthEnd = new Map<string, (typeof nav)[number]>();
+        for (const x of nav) monthEnd.set(x.date.slice(0, 6), x);
+        let prev = nav[0];
+        const mrows: (string | number)[][] = [];
+        for (const [m, x] of monthEnd) {
+          if (x === nav[0]) continue;
+          mrows.push([m, ((x.nav / prev.nav - 1) * 100).toFixed(1), ((x.kospi / prev.kospi - 1) * 100).toFixed(1)]);
+          prev = x;
+        }
+        out.push(mdTable(["월", "펀드", "KOSPI"], mrows));
+
+        out.push(`\n### 유니버스`);
+        for (const u of report.universes) {
+          out.push(
+            `- ${u.date}: 지주사 제외 ${u.holdco}종목${u.added ? ` · 신규 ${u.added.length} · 제외 ${u.removed!.length}` : ""}`
+          );
+        }
+        for (const q of base.quality) out.push(`- ${q.label}: 적격 ${q.eligible} / 제외 ${q.excluded} · 퀄리티 상위: ${q.top.map((x) => `${x.name} ${x.q}`).join(", ")}`);
+        out.push(`- 재무 누락: ${Object.entries(report.missingFinancials).map(([k, v]) => `${k} ${v.length}종목`).join(", ")}`);
+        out.push(`- 주요사항 공시 반영 ${report.filings}건 · 기준금리 인상일 ${report.hikes.join(", ") || "없음"}`);
+        if (report.corporateActions.length)
+          out.push(`- 주가 조정(분할·무상증자 등) ${report.corporateActions.length}건: ${report.corporateActions.slice(0, 25).map((c) => `${c.name} ${c.date} ×${c.ratio}`).join(", ")}`);
+        out.push(`- 소요 시간(초): ${Object.entries(report.timings).map(([k, v]) => `${k} ${v}`).join(", ")}`);
+
+        const attr = attribution(base, input);
+        out.push(`\n### 종목별 손익 기여 (원)\n\`\`\`csv\nname,pnl\n${attr.map((a) => `${csv(a.name)},${a.pnl}`).join("\n")}\n\`\`\``);
+        out.push(
+          `\n### 최종 보유\n${mdTable(["종목", "수량", "평균단가", "종가"], base.finalPositions.map((p) => [p.name, p.shares, won(p.avg), won(p.price)]))}`
+        );
+
+        if (detail === "full") {
+          out.push(
+            `\n### 주간 결정\n\`\`\`csv\ndate,exposure,signals,picks,corr_skip,actions\n${base.decisions
+              .map((d) =>
+                [
+                  d.date,
+                  Math.round(d.exposure * 100),
+                  csv(d.signals.join(" · ") || "없음"),
+                  csv(d.picks.map((p) => `${p.name} ${p.w}% (${p.total})`).join(" · ")),
+                  csv(d.corrSkipped.map(([a, b]) => `${a}↔${b}`).join(" · ") || "-"),
+                  csv(d.actions.join(" · ") || "변경 없음"),
+                ].join(",")
+              )
+              .join("\n")}\n\`\`\``
+          );
+          out.push(
+            `\n### 거래\n\`\`\`csv\ndate,name,side,shares,price,amount,reason,pnl\n${base.trades
+              .map((x) => [x.date, csv(x.name), x.side, x.shares, x.price, x.amount, x.reason, x.pnl ?? ""].join(","))
+              .join("\n")}\n\`\`\``
+          );
+          out.push(`\n### 일별 NAV\n\`\`\`csv\ndate,nav,cash,n,kospi\n${nav.map((x) => [x.date, x.nav, x.cash, x.n, x.kospi].join(",")).join("\n")}\n\`\`\``);
+          const secs = new Map<string, number>();
+          for (const d of base.decisions) for (const p of d.picks) secs.set(input.stocks[p.code]?.sector ?? "?", 0);
+          out.push(`\n업종 코드: ${[...secs.keys()].map((s) => `${s}=${sectorLabel(s)}`).join(", ")}`);
+        }
+        out.push(`\n모의 백테스트이며 투자 조언이 아닙니다.`);
+        return textResult(out.join("\n"));
+      } catch (e) {
+        return errorResult(e);
+      }
+    }
+  );
+}

@@ -1,0 +1,531 @@
+// Pure backtest engine for the long-only quality fund. No I/O here: data.ts
+// gathers prices, financials, filings and macro series, and this file only
+// applies the fund's rules to them.
+
+export interface StockInfo {
+  code: string;
+  name: string;
+  market: "KOSPI" | "KOSDAQ";
+  sector: string;
+}
+
+export interface Financials {
+  rev: number; // won
+  revPrev: number;
+  op: number;
+  opPrev: number;
+  ni: number;
+  equity: number;
+  liab: number;
+}
+
+export interface FilingEvent {
+  date: string; // YYYYMMDD
+  code: string;
+  type: "capital" | "lawsuit" | "buyback" | "control";
+  title: string;
+}
+
+export interface MacroWeek {
+  weekEnd: string; // YYYY-MM-DD
+  dgs10: number;
+  hy: number;
+  t10y2y: number;
+}
+
+export interface EngineInput {
+  dates: string[]; // trading days, ascending, including the lookback window
+  px: Record<string, (number | null)[]>; // adjusted closes aligned with dates
+  stocks: Record<string, StockInfo>;
+  universes: { from: string; codes: string[] }[]; // decision date >= from uses this list
+  financials: { fy: string; from: string; data: Record<string, Financials> }[];
+  excluded: Record<string, string>; // code -> reason (holding company etc.), applied before scoring
+  events: FilingEvent[];
+  macro: MacroWeek[];
+  hikes: string[]; // YYYYMMDD dates the Korean base rate went up
+  kospi: Record<string, number>; // YYYYMMDD -> index close
+  start: string; // base date: NAV is 1e8 at this close, first rebalance on the next trading day
+  end: string;
+}
+
+export interface EngineOptions {
+  noStop?: boolean;
+  noCorr?: boolean;
+  capital?: number;
+}
+
+export interface Trade {
+  date: string;
+  code: string;
+  name: string;
+  side: "매수" | "매도";
+  shares: number;
+  price: number;
+  amount: number;
+  reason: string;
+  pnl: number | null;
+}
+
+export interface Pick {
+  code: string;
+  name: string;
+  q: number;
+  trend: number;
+  dd: number;
+  event: number;
+  total: number;
+  w?: number;
+}
+
+export interface Decision {
+  date: string;
+  basedOn: string;
+  exposure: number;
+  signals: string[];
+  picks: Pick[];
+  nearMiss: { name: string; total: number }[];
+  corrSkipped: [string, string][];
+  actions: string[];
+  eligible: number;
+}
+
+export interface NavPoint {
+  date: string;
+  nav: number;
+  cash: number;
+  n: number;
+  kospi: number;
+}
+
+export interface EngineResult {
+  nav: NavPoint[];
+  trades: Trade[];
+  decisions: Decision[];
+  finalPositions: { code: string; name: string; shares: number; avg: number; price: number }[];
+  quality: { label: string; eligible: number; excluded: number; top: { name: string; q: number }[] }[];
+}
+
+const BUY = 0.001;
+const SELL = 0.002;
+
+function toDate(s: string): Date {
+  return new Date(Date.UTC(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8)));
+}
+function isoWeek(s: string): string {
+  const d = toDate(s);
+  const day = (d.getUTCDay() + 6) % 7;
+  d.setUTCDate(d.getUTCDate() - day + 3);
+  const firstThu = new Date(Date.UTC(d.getUTCFullYear(), 0, 4));
+  const wk = 1 + Math.round(((d.getTime() - firstThu.getTime()) / 86400000 - 3 + ((firstThu.getUTCDay() + 6) % 7)) / 7);
+  return `${d.getUTCFullYear()}-${wk}`;
+}
+const dayDiff = (a: string, b: string) => Math.round((toDate(a).getTime() - toDate(b).getTime()) / 86400000);
+const r1 = (x: number) => Math.round(x * 10) / 10;
+
+function stdev(x: number[]): number {
+  const m = x.reduce((a, b) => a + b, 0) / x.length;
+  return Math.sqrt(x.reduce((a, b) => a + (b - m) ** 2, 0) / (x.length - 1));
+}
+
+function corr(a: (number | null)[], b: (number | null)[]): number {
+  const xs: number[] = [];
+  const ys: number[] = [];
+  for (let k = 0; k < Math.min(a.length, b.length); k++) {
+    const x = a[k];
+    const y = b[k];
+    if (x !== null && y !== null) {
+      xs.push(x);
+      ys.push(y);
+    }
+  }
+  if (xs.length < 10) return 0;
+  const mx = xs.reduce((s, v) => s + v, 0) / xs.length;
+  const my = ys.reduce((s, v) => s + v, 0) / ys.length;
+  let sxy = 0;
+  let sxx = 0;
+  let syy = 0;
+  for (let k = 0; k < xs.length; k++) {
+    sxy += (xs[k] - mx) * (ys[k] - my);
+    sxx += (xs[k] - mx) ** 2;
+    syy += (ys[k] - my) ** 2;
+  }
+  return sxx > 0 && syy > 0 ? sxy / Math.sqrt(sxx * syy) : 0;
+}
+
+interface Quality {
+  q: number;
+}
+
+// Percentile-rank quality score (max 60), computed among the names in one
+// universe that pass the exclusion rules, with one fiscal year's numbers.
+function scoreQuality(
+  codes: string[],
+  fin: Record<string, Financials>,
+  excluded: Record<string, string>
+): { scores: Record<string, Quality>; excluded: Record<string, string> } {
+  type M = { code: string; roe: number; opm: number; debt: number; g: number; og: number };
+  const ok: M[] = [];
+  const ex: Record<string, string> = {};
+  for (const c of codes) {
+    if (excluded[c]) {
+      ex[c] = excluded[c];
+      continue;
+    }
+    const f = fin[c];
+    if (!f || !Number.isFinite(f.rev) || !Number.isFinite(f.equity) || f.equity <= 0) {
+      ex[c] = "재무 없음";
+      continue;
+    }
+    const why: string[] = [];
+    if (!(f.op > 0) || !(f.ni > 0)) why.push("적자");
+    const debt = (f.liab / f.equity) * 100;
+    if (debt > 200) why.push("부채비율>200%");
+    if (f.rev < 1e11) why.push("매출<1,000억");
+    if (why.length) {
+      ex[c] = why.join(", ");
+      continue;
+    }
+    const g = f.revPrev > 0 ? (f.rev / f.revPrev - 1) * 100 : 0;
+    let og = f.opPrev > 0 ? (f.op / f.opPrev - 1) * 100 : f.op > 0 ? 100 : -100;
+    og = Math.max(-100, Math.min(200, og));
+    ok.push({ code: c, roe: (f.ni / f.equity) * 100, opm: (f.op / f.rev) * 100, debt, g, og });
+  }
+  const pct = (vals: number[], v: number) => vals.filter((x) => x < v).length / Math.max(1, vals.length - 1);
+  const keys: [keyof M, number, number][] = [
+    ["roe", 1, 0.3],
+    ["opm", 1, 0.25],
+    ["debt", -1, 0.15],
+    ["g", 1, 0.15],
+    ["og", 1, 0.15],
+  ];
+  const scores: Record<string, Quality> = {};
+  const p: Record<string, number> = {};
+  for (const m of ok) p[m.code] = 0;
+  for (const [k, sign, w] of keys) {
+    const vals = ok.map((m) => (m[k] as number) * sign);
+    for (const m of ok) p[m.code] += w * pct(vals, (m[k] as number) * sign);
+  }
+  for (const m of ok) scores[m.code] = { q: r1(60 * p[m.code]) };
+  return { scores, excluded: ex };
+}
+
+export function runBacktest(input: EngineInput, opts: EngineOptions = {}): EngineResult {
+  const { dates, px, stocks } = input;
+  const capital = opts.capital ?? 1e8;
+  const kd = Object.keys(input.kospi).sort();
+  const startIdx = dates.indexOf(input.start);
+  if (startIdx < 0) throw new Error(`시작일 ${input.start}이 거래일 목록에 없습니다.`);
+  const endIdx = dates.lastIndexOf(dates.filter((d) => d <= input.end).slice(-1)[0]);
+  const name = (c: string) => stocks[c]?.name ?? c;
+
+  // Quality cache per (universe, fiscal year)
+  const qCache = new Map<string, ReturnType<typeof scoreQuality>>();
+  const qualityReport: EngineResult["quality"] = [];
+  function qualityFor(dec: string) {
+    const u = [...input.universes].filter((x) => x.from <= dec).pop() ?? input.universes[0];
+    const f = [...input.financials].filter((x) => x.from <= dec).pop() ?? input.financials[0];
+    const key = `${u.from}|${f.fy}`;
+    let hit = qCache.get(key);
+    if (!hit) {
+      hit = scoreQuality(u.codes, f.data, input.excluded);
+      qCache.set(key, hit);
+      const top = Object.entries(hit.scores)
+        .sort((a, b) => b[1].q - a[1].q)
+        .slice(0, 15)
+        .map(([c, s]) => ({ name: name(c), q: s.q }));
+      qualityReport.push({
+        label: `유니버스 ${u.from} · FY${f.fy}`,
+        eligible: Object.keys(hit.scores).length,
+        excluded: Object.keys(hit.excluded).length,
+        top,
+      });
+    }
+    return hit;
+  }
+
+  const closesUpTo = (c: string, i: number, n: number): number[] => {
+    const arr = px[c];
+    if (!arr) return [];
+    const out: number[] = [];
+    for (let k = Math.max(0, i - n + 1); k <= i; k++) {
+      const v = arr[k];
+      if (v !== null && v !== undefined) out.push(v);
+    }
+    return out;
+  };
+  // Returns aligned to dates (null where either day is missing) for correlation.
+  const alignedRets = (c: string, i: number, n: number): (number | null)[] => {
+    const arr = px[c] ?? [];
+    const out: (number | null)[] = [];
+    for (let k = i - n + 1; k <= i; k++) {
+      const a = arr[k - 1];
+      const b = arr[k];
+      out.push(a !== null && a !== undefined && b !== null && b !== undefined && a > 0 ? b / a - 1 : null);
+    }
+    return out;
+  };
+  const plainRets = (c: string, i: number, n: number): number[] => {
+    const p = closesUpTo(c, i, n + 1);
+    const out: number[] = [];
+    for (let k = 0; k + 1 < p.length; k++) out.push(p[k + 1] / p[k] - 1);
+    return out;
+  };
+
+  function eventScore(code: string, dec: string): { score: number; why: string[] } {
+    let cap = false;
+    let law = false;
+    let ctl = false;
+    let b = 0;
+    const why: string[] = [];
+    for (const e of input.events) {
+      if (e.code !== code) continue;
+      const diff = dayDiff(dec, e.date);
+      if (!(diff > 0 && diff <= 90)) continue;
+      if (e.type === "capital") cap = true;
+      else if (e.type === "lawsuit") law = true;
+      else if (e.type === "control") ctl = true;
+      else if (e.type === "buyback") b += 5;
+      why.push(`${e.title} ${e.date}`);
+    }
+    return { score: (cap ? -15 : 0) + (law ? -5 : 0) + (ctl ? -10 : 0) + Math.min(b, 10), why };
+  }
+
+  function macro(dec: string, j: number) {
+    const decIso = `${dec.slice(0, 4)}-${dec.slice(4, 6)}-${dec.slice(6, 8)}`;
+    const past = input.macro.filter((m) => m.weekEnd < decIso);
+    const sig: string[] = [];
+    if (past.length >= 5) {
+      const cur = past[past.length - 1];
+      const prev = past[past.length - 5];
+      if (cur.dgs10 - prev.dgs10 >= 0.2) sig.push("美10Y 급등");
+      if (cur.hy >= 4.0 || cur.hy - prev.hy >= 0.3) sig.push("HY 스프레드");
+      if (cur.t10y2y < 0) sig.push("장단기 역전");
+    }
+    if (input.hikes.some((h) => h < dec && dayDiff(dec, h) <= 92)) sig.push("기준금리 인상");
+    const kk = kd.filter((d) => d <= dates[j]).slice(-60);
+    if (kk.length) {
+      const hi = Math.max(...kk.map((d) => input.kospi[d]));
+      if (input.kospi[kk[kk.length - 1]] / hi - 1 <= -0.2) sig.push("KOSPI -20%");
+    }
+    const n = sig.length;
+    return { exp: n <= 1 ? 0.9 : n === 2 ? 0.75 : 0.55, sig };
+  }
+
+  function select(j: number, dec: string, noCorr: boolean) {
+    const { scores } = qualityFor(dec);
+    const cand: Pick[] = [];
+    for (const [c, s] of Object.entries(scores)) {
+      const p = closesUpTo(c, j, 60);
+      if (p.length < 21 || px[c]?.[j] === null || px[c]?.[j] === undefined) continue;
+      const dd = p[p.length - 1] / Math.max(...p) - 1;
+      const tr = dd > -0.15 ? 20 : dd > -0.3 ? 10 : 0;
+      const ev = eventScore(c, dec).score;
+      cand.push({ code: c, name: name(c), q: s.q, trend: tr, dd: r1(dd * 100), event: ev, total: r1(s.q + tr + ev) });
+    }
+    cand.sort((a, b) => b.total - a.total || b.q - a.q || (a.code < b.code ? -1 : 1));
+    const pick: Pick[] = [];
+    const skipped: [string, string][] = [];
+    for (const x of cand) {
+      if (x.total < 45 || pick.length >= 10) break;
+      if (!noCorr) {
+        const r = alignedRets(x.code, j, 60);
+        const bad = pick.find((p) => corr(r, alignedRets(p.code, j, 60)) >= 0.85);
+        if (bad) {
+          skipped.push([x.name, bad.name]);
+          continue;
+        }
+      }
+      pick.push(x);
+    }
+    return { pick, cand, skipped, eligible: Object.keys(scores).length };
+  }
+
+  function weights(pick: Pick[], j: number, exp: number): Record<string, number> {
+    if (!pick.length) return {};
+    const inv: Record<string, number> = {};
+    for (const p of pick) {
+      const r = plainRets(p.code, j, 20);
+      const sd = r.length >= 5 ? stdev(r) : NaN;
+      inv[p.code] = Number.isFinite(sd) && sd > 0 ? 1 / sd : 0;
+    }
+    const s = Object.values(inv).reduce((a, b) => a + b, 0);
+    const w: Record<string, number> = {};
+    for (const c of Object.keys(inv)) w[c] = s > 0 ? (exp * inv[c]) / s : 0;
+    for (let it = 0; it < 50; it++) {
+      let changed = false;
+      for (const c of Object.keys(w)) {
+        if (w[c] > 0.2 + 1e-12) {
+          w[c] = 0.2;
+          changed = true;
+        }
+      }
+      const secs: Record<string, string[]> = {};
+      for (const c of Object.keys(w)) (secs[stocks[c]?.sector ?? "?"] ??= []).push(c);
+      for (const cs of Object.values(secs)) {
+        const t = cs.reduce((a, c) => a + w[c], 0);
+        if (t > 0.3 + 1e-12) {
+          for (const c of cs) w[c] *= 0.3 / t;
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+    return w;
+  }
+
+  // ---- simulation
+  let cash = capital;
+  const pos = new Map<string, { shares: number; avg: number }>();
+  const lastPx: Record<string, number> = {};
+  const navHist: NavPoint[] = [];
+  const trades: Trade[] = [];
+  const decisions: Decision[] = [];
+  let peak = capital;
+
+  const priceAt = (c: string, i: number): number => {
+    const v = px[c]?.[i];
+    if (v !== null && v !== undefined) {
+      lastPx[c] = v;
+      return v;
+    }
+    return lastPx[c] ?? 0;
+  };
+  const navAt = (i: number) => {
+    let v = cash;
+    for (const [c, p] of pos) v += p.shares * priceAt(c, i);
+    return v;
+  };
+  function trade(c: string, sh: number, price: number, d: string, why: string) {
+    if (!sh) return;
+    if (sh > 0) {
+      cash -= sh * price * (1 + BUY);
+      const cur = pos.get(c) ?? { shares: 0, avg: 0 };
+      const tot = cur.shares + sh;
+      pos.set(c, { shares: tot, avg: (cur.shares * cur.avg + sh * price) / tot });
+      trades.push({ date: d, code: c, name: name(c), side: "매수", shares: sh, price, amount: Math.round(sh * price), reason: why, pnl: null });
+    } else {
+      const cur = pos.get(c)!;
+      const q = -sh;
+      cash += q * price * (1 - SELL);
+      const pnl = q * (price * (1 - SELL) - cur.avg * (1 + BUY));
+      if (q >= cur.shares) pos.delete(c);
+      else pos.set(c, { shares: cur.shares - q, avg: cur.avg });
+      trades.push({ date: d, code: c, name: name(c), side: "매도", shares: q, price, amount: Math.round(q * price), reason: why, pnl: Math.round(pnl) });
+    }
+  }
+
+  for (let i = startIdx; i <= endIdx; i++) {
+    const d = dates[i];
+    const isRebal = (i > startIdx && isoWeek(dates[i - 1]) !== isoWeek(d)) || i === startIdx + 1;
+    if (isRebal) {
+      const j = i - 1;
+      const pd = dates[j];
+      const { exp, sig } = macro(d, j);
+      const { pick, cand, skipped, eligible } = select(j, d, !!opts.noCorr);
+      const w = weights(pick, j, exp);
+      const NAV = navAt(j);
+      const cur: Record<string, number> = {};
+      for (const [c, p] of pos) cur[c] = (p.shares * priceAt(c, j)) / NAV;
+      const all = [...new Set([...Object.keys(cur), ...Object.keys(w)])].sort(
+        (a, b) => (w[a] ?? 0) - (cur[a] ?? 0) - ((w[b] ?? 0) - (cur[b] ?? 0))
+      );
+      const acts: string[] = [];
+      for (const c of all) {
+        const tw = w[c] ?? 0;
+        const cw = cur[c] ?? 0;
+        if (Math.abs(tw - cw) < 0.02 && !(tw === 0 && cw > 0)) continue;
+        const p = priceAt(c, j);
+        if (!(p > 0)) continue;
+        let sh: number;
+        let why: string;
+        if (tw === 0) {
+          sh = -(pos.get(c)?.shares ?? 0);
+          why = "편출";
+        } else {
+          sh = Math.round(((tw - cw) * NAV) / p);
+          if (sh > 0) sh = Math.min(sh, Math.floor(cash / (p * (1 + BUY))));
+          why = cw === 0 ? "신규편입" : sh > 0 ? "비중확대" : "비중축소";
+        }
+        if (sh) {
+          trade(c, sh, p, pd, why);
+          acts.push(`${name(c)} ${why}`);
+        }
+      }
+      decisions.push({
+        date: d,
+        basedOn: pd,
+        exposure: exp,
+        signals: sig,
+        picks: pick.map((p) => ({ ...p, w: r1((w[p.code] ?? 0) * 100) })),
+        nearMiss: cand.filter((x) => !pick.includes(x)).slice(0, 5).map((x) => ({ name: x.name, total: x.total })),
+        corrSkipped: skipped,
+        actions: acts,
+        eligible,
+      });
+    }
+    if (!opts.noStop) {
+      for (const [c, p] of [...pos]) {
+        const v = px[c]?.[i];
+        if (v !== null && v !== undefined && v <= p.avg * 0.85) trade(c, -p.shares, v, d, "손절 -15%");
+      }
+    }
+    let N = navAt(i);
+    peak = Math.max(peak, N);
+    if (!opts.noStop && N <= 0.9 * peak && pos.size) {
+      for (const [c, p] of [...pos]) {
+        const h = Math.floor(p.shares / 2);
+        if (h) trade(c, -h, priceAt(c, i), d, "NAV -10% 절반축소");
+      }
+      N = navAt(i);
+      peak = N;
+    }
+    navHist.push({ date: d, nav: Math.round(N), cash: Math.round(cash), n: pos.size, kospi: input.kospi[d] ?? NaN });
+  }
+  const last = endIdx;
+  return {
+    nav: navHist,
+    trades,
+    decisions,
+    finalPositions: [...pos].map(([c, p]) => ({ code: c, name: name(c), shares: p.shares, avg: Math.round(p.avg), price: priceAt(c, last) })),
+    quality: qualityReport,
+  };
+}
+
+// ---- summary statistics shared by the tool's report
+export function stats(series: number[]) {
+  const r: number[] = [];
+  for (let k = 0; k + 1 < series.length; k++) r.push(series[k + 1] / series[k] - 1);
+  const m = r.reduce((a, b) => a + b, 0) / r.length;
+  const sd = Math.sqrt(r.reduce((a, b) => a + (b - m) ** 2, 0) / (r.length - 1));
+  let pk = series[0];
+  let mdd = 0;
+  for (const v of series) {
+    pk = Math.max(pk, v);
+    mdd = Math.min(mdd, v / pk - 1);
+  }
+  return {
+    ret: r1((series[series.length - 1] / series[0] - 1) * 100),
+    vol: r1(sd * Math.sqrt(250) * 100),
+    sharpe: Math.round((m / sd) * Math.sqrt(250) * 100) / 100,
+    mdd: r1(mdd * 100),
+  };
+}
+
+export function attribution(res: EngineResult, input: EngineInput): { name: string; pnl: number }[] {
+  const flow: Record<string, number> = {};
+  const hold: Record<string, number> = {};
+  for (const t of res.trades) {
+    const a = t.shares * t.price;
+    flow[t.code] = (flow[t.code] ?? 0) + (t.side === "매수" ? -a * (1 + BUY) : a * (1 - SELL));
+    hold[t.code] = (hold[t.code] ?? 0) + (t.side === "매수" ? t.shares : -t.shares);
+  }
+  const endIdx = input.dates.lastIndexOf(res.nav[res.nav.length - 1].date);
+  const lastPrice = (c: string) => {
+    const arr = input.px[c] ?? [];
+    for (let k = endIdx; k >= 0; k--) if (arr[k] !== null && arr[k] !== undefined) return arr[k] as number;
+    return 0;
+  };
+  return Object.keys(flow)
+    .map((c) => ({ name: input.stocks[c]?.name ?? c, pnl: Math.round(flow[c] + hold[c] * lastPrice(c)) }))
+    .sort((a, b) => b.pnl - a.pnl);
+}
