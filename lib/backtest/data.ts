@@ -144,18 +144,39 @@ async function corpCodes(key: string): Promise<Map<string, string>> {
   return map;
 }
 
-const finCache = new Map<string, Record<string, Financials>>();
-async function financials(key: string, corps: { code: string; corp: string }[], year: string): Promise<Record<string, Financials>> {
-  const out: Record<string, Financials> = {};
+// One periodic report for many companies. Income-statement values are year-to-date
+// (cumulative) figures; balance-sheet values are at the period end.
+interface RawReport {
+  rev: number;
+  revP: number; // same period last year (YTD)
+  op: number;
+  opP: number;
+  ni: number;
+  niP: number;
+  equity: number;
+  liab: number;
+}
+const repCache = new Map<string, RawReport | null>();
+async function periodicReport(
+  key: string,
+  corps: { code: string; corp: string }[],
+  year: number,
+  reprt: "11011" | "11012" | "11013" | "11014"
+): Promise<Record<string, RawReport>> {
+  const out: Record<string, RawReport> = {};
   const todo = corps.filter((c) => {
-    const hit = finCache.get(`${year}:${c.corp}`);
-    if (hit) Object.assign(out, hit);
-    return !hit;
+    const ck = `${year}:${reprt}:${c.corp}`;
+    if (repCache.has(ck)) {
+      const hit = repCache.get(ck);
+      if (hit) out[c.code] = hit;
+      return false;
+    }
+    return true;
   });
   const batches: { code: string; corp: string }[][] = [];
   for (let i = 0; i < todo.length; i += 100) batches.push(todo.slice(i, i + 100));
   await mapLimit(batches, 3, async (batch) => {
-    const obj = await dartJson("fnlttMultiAcnt.json", { corp_code: batch.map((b) => b.corp).join(","), bsns_year: year, reprt_code: "11011" }, key);
+    const obj = await dartJson("fnlttMultiAcnt.json", { corp_code: batch.map((b) => b.corp).join(","), bsns_year: String(year), reprt_code: reprt }, key);
     const list = (obj.list ?? []) as Record<string, string>[];
     const byCorp = new Map<string, Record<string, string>[]>();
     for (const r of list) {
@@ -163,31 +184,123 @@ async function financials(key: string, corps: { code: string; corp: string }[], 
       if (!byCorp.has(k)) byCorp.set(k, []);
       byCorp.get(k)!.push(r);
     }
+    const annual = reprt === "11011";
+    const firstQ = reprt === "11013";
     for (const b of batch) {
       const rows = byCorp.get(b.corp) ?? [];
       const cfs = rows.filter((r) => r.fs_div === "CFS");
       const use = cfs.length ? cfs : rows.filter((r) => r.fs_div === "OFS");
       const find = (re: RegExp) => use.find((r) => re.test(String(r.account_nm ?? "").replace(/\s/g, "")));
+      // Year-to-date amount: the annual report and Q1 report amounts are already cumulative;
+      // half-year and Q3 reports carry the cumulative figure in *_add_amount.
+      const ytd = (r: Record<string, string> | undefined, prior: boolean): number => {
+        if (!r) return NaN;
+        if (annual || firstQ) return n(prior ? r.frmtrm_amount : r.thstrm_amount);
+        return n(prior ? r.frmtrm_add_amount : r.thstrm_add_amount);
+      };
       const rev = find(/^(매출액|수익\(매출액\)|영업수익|매출)$/);
       const op = find(/^영업이익/);
       const ni = find(/^당기순이익/);
       const eq = find(/^자본총계$/);
       const li = find(/^부채총계$/);
-      const f: Financials = {
-        rev: n(rev?.thstrm_amount),
-        revPrev: n(rev?.frmtrm_amount),
-        op: n(op?.thstrm_amount),
-        opPrev: n(op?.frmtrm_amount),
-        ni: n(ni?.thstrm_amount),
+      const rec: RawReport = {
+        rev: ytd(rev, false),
+        revP: ytd(rev, true),
+        op: ytd(op, false),
+        opP: ytd(op, true),
+        ni: ytd(ni, false),
+        niP: ytd(ni, true),
         equity: n(eq?.thstrm_amount),
         liab: n(li?.thstrm_amount),
       };
-      const rec = { [b.code]: f };
-      finCache.set(`${year}:${b.corp}`, rec);
-      Object.assign(out, rec);
+      const ok = Number.isFinite(rec.rev) && Number.isFinite(rec.op) && Number.isFinite(rec.ni) && Number.isFinite(rec.equity);
+      repCache.set(`${year}:${reprt}:${b.corp}`, ok ? rec : null);
+      if (ok) out[b.code] = rec;
     }
   });
   return out;
+}
+
+type Rep = "11011" | "11012" | "11013" | "11014";
+interface FinPeriod {
+  label: string;
+  from: string; // first decision date the report may be used (day after the filing deadline)
+  year: number;
+  rep: Rep;
+}
+// Filing deadlines: annual by 3/31, Q1 by 5/15, half-year by 8/14, Q3 by 11/14.
+function finSchedule(start: string, end: string): FinPeriod[] {
+  const out: FinPeriod[] = [];
+  const y0 = +start.slice(0, 4);
+  for (let y = y0 - 1; y <= +end.slice(0, 4); y++) {
+    out.push({ label: `${y - 1} 연간`, from: `${y}0401`, year: y - 1, rep: "11011" });
+    out.push({ label: `${y} 1분기`, from: `${y}0516`, year: y, rep: "11013" });
+    out.push({ label: `${y} 반기`, from: `${y}0815`, year: y, rep: "11012" });
+    out.push({ label: `${y} 3분기`, from: `${y}1115`, year: y, rep: "11014" });
+  }
+  // keep the last period available at the start, and every period that begins before the end
+  const before = out.filter((p) => p.from <= start);
+  const first = before[before.length - 1];
+  return [first, ...out.filter((p) => p.from > start && p.from <= end)];
+}
+
+// Trailing-twelve-month figures from a YTD report: YTD + last annual - last year's same YTD.
+function toFinancials(r: RawReport, prevAnnual: RawReport | undefined, annual: boolean): Financials | null {
+  const growth = (cur: number, prev: number, isOp: boolean) =>
+    prev > 0 ? (cur / prev - 1) * 100 : isOp ? (cur > 0 ? 100 : -100) : 0;
+  if (annual) {
+    return { rev: r.rev, revPrev: r.revP, op: r.op, opPrev: r.opP, ni: r.ni, equity: r.equity, liab: r.liab, gRev: growth(r.rev, r.revP, false), gOp: growth(r.op, r.opP, true) };
+  }
+  if (!prevAnnual || ![r.revP, r.opP, r.niP].every(Number.isFinite)) return null;
+  const ttm = (cur: number, curP: number, ann: number) => cur + ann - curP;
+  return {
+    rev: ttm(r.rev, r.revP, prevAnnual.rev),
+    revPrev: NaN,
+    op: ttm(r.op, r.opP, prevAnnual.op),
+    opPrev: NaN,
+    ni: ttm(r.ni, r.niP, prevAnnual.ni),
+    equity: r.equity,
+    liab: r.liab,
+    gRev: growth(r.rev, r.revP, false),
+    gOp: growth(r.op, r.opP, true),
+  };
+}
+
+async function quarterlyFinancials(key: string, corps: { code: string; corp: string }[], start: string, end: string) {
+  const sched = finSchedule(start, end);
+  const need = new Map<string, { year: number; rep: Rep }>();
+  for (const p of sched) {
+    need.set(`${p.year}:${p.rep}`, { year: p.year, rep: p.rep });
+    if (p.rep !== "11011") need.set(`${p.year - 1}:11011`, { year: p.year - 1, rep: "11011" });
+  }
+  const keys = [...need.keys()];
+  const got = await mapLimit(keys, 2, (k) => periodicReport(key, corps, need.get(k)!.year, need.get(k)!.rep));
+  const reports = new Map(keys.map((k, i) => [k, got[i]]));
+  const periods: { fy: string; from: string; data: Record<string, Financials> }[] = [];
+  const missing: Record<string, string[]> = {};
+  const carried: Record<string, number> = {};
+  let prev: Record<string, Financials> = {};
+  for (const p of sched) {
+    const cur = reports.get(`${p.year}:${p.rep}`) ?? {};
+    const ann = reports.get(`${p.year - 1}:11011`) ?? {};
+    const data: Record<string, Financials> = {};
+    let c = 0;
+    const miss: string[] = [];
+    for (const { code } of corps) {
+      const r = cur[code];
+      const f = r ? toFinancials(r, ann[code], p.rep === "11011") : null;
+      if (f) data[code] = f;
+      else if (prev[code]) {
+        data[code] = prev[code]; // report not filed yet or incomplete: keep the last known figures
+        c++;
+      } else miss.push(code);
+    }
+    periods.push({ fy: p.label, from: periods.length ? p.from : "00000000", data });
+    missing[p.label] = miss;
+    carried[p.label] = c;
+    prev = data;
+  }
+  return { periods, missing, carried };
 }
 
 const sectorCache = new Map<string, string>();
@@ -287,6 +400,7 @@ export interface BuildReport {
   universes: { date: string; kospi: number; kosdaq: number; holdco: number; added?: string[]; removed?: string[] }[];
   corporateActions: { name: string; date: string; ratio: number }[];
   missingFinancials: Record<string, string[]>;
+  carriedFinancials: Record<string, number>;
   filings: number;
   hikes: string[];
 }
@@ -399,15 +513,12 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
   const cmap = await corpCodes(keys.dart);
   const corps = allCodes.filter((c) => cmap.has(c)).map((c) => ({ code: c, corp: cmap.get(c)! }));
   const corpToCode = new Map(corps.map((c) => [c.corp, c.code]));
-  const [f24, f25, sec, events] = await Promise.all([
-    financials(keys.dart, corps, String(+o.start.slice(0, 4) - 2)),
-    financials(keys.dart, corps, String(+o.start.slice(0, 4) - 1)),
+  const [fin, sec, events] = await Promise.all([
+    quarterlyFinancials(keys.dart, corps, o.start, o.end),
     sectors(keys.dart, corps),
     filings(keys.dart, corpToCode, shiftDays(o.start, -95), o.end),
   ]);
   for (const c of allCodes) stocks[c].sector = sec[c] ?? "?";
-  const missing = (f: Record<string, Financials>) =>
-    allCodes.filter((c) => !excluded[c] && !(Number.isFinite(f[c]?.rev) && Number.isFinite(f[c]?.equity))).map((c) => stocks[c].name);
   lap("dart", t2);
 
   // 4) macro
@@ -445,10 +556,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
     px,
     stocks,
     universes,
-    financials: [
-      { fy: String(+o.start.slice(0, 4) - 2), from: "00000000", data: f24 },
-      { fy: String(+o.start.slice(0, 4) - 1), from: `${o.start.slice(0, 4)}0401`, data: f25 },
-    ],
+    financials: fin.periods,
     excluded,
     events,
     macro,
@@ -461,7 +569,10 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
     timings,
     universes: uniReport,
     corporateActions,
-    missingFinancials: { [`FY${+o.start.slice(0, 4) - 2}`]: missing(f24), [`FY${+o.start.slice(0, 4) - 1}`]: missing(f25) },
+    missingFinancials: Object.fromEntries(
+      Object.entries(fin.missing).map(([k, v]) => [k, v.filter((c) => !excluded[c]).map((c) => stocks[c]?.name ?? c)])
+    ),
+    carriedFinancials: fin.carried,
     filings: events.length,
     hikes,
   };

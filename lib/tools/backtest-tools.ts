@@ -23,6 +23,7 @@ export function registerBacktestTools(server: McpServer) {
         "an approximation of KOSPI200 / KOSDAQ150). Rules: holding companies excluded; losses, debt ratio",
         ">200%, revenue <1,000억 excluded; quality score (max 60, percentile of ROE 30%, OPM 25%, low debt 15%,",
         "revenue growth 15%, operating-profit growth 15%) + trend (60-day drawdown: within -15% → 20, -30% → 10)",
+        "(financials: latest periodic report after its legal filing deadline — annual 4/1, Q1 5/16, half 8/15, Q3 11/15 — trailing-12-month income, latest balance sheet, growth = year-to-date vs same period last year)",
         "+ filings (90 days: rights issue/CB/BW/EB -15 once, lawsuit -5, largest-shareholder change -10,",
         "buyback/cancellation +5 each up to +10); total ≥45, up to 10 names, skip correlation ≥0.85;",
         "inverse 20-day volatility weights, 20% name cap, 30% sector cap (KSIC 3-digit from DART);",
@@ -99,7 +100,11 @@ export function registerBacktestTools(server: McpServer) {
           );
         }
         for (const q of base.quality) out.push(`- ${q.label}: 적격 ${q.eligible} / 제외 ${q.excluded} · 퀄리티 상위: ${q.top.map((x) => `${x.name} ${x.q}`).join(", ")}`);
-        out.push(`- 재무 누락: ${Object.entries(report.missingFinancials).map(([k, v]) => `${k} ${v.length}종목`).join(", ")}`);
+        out.push(
+          `- 재무 반영(공시 기한 다음 날부터): ${Object.entries(report.missingFinancials)
+            .map(([k, v]) => `${k} 누락 ${v.length} · 이전 보고서 유지 ${report.carriedFinancials[k] ?? 0}`)
+            .join(" / ")}`
+        );
         out.push(`- 주요사항 공시 반영 ${report.filings}건 · 기준금리 인상일 ${report.hikes.join(", ") || "없음"}`);
         if (report.corporateActions.length)
           out.push(`- 주가 조정(분할·무상증자 등) ${report.corporateActions.length}건: ${report.corporateActions.slice(0, 25).map((c) => `${c.name} ${c.date} ×${c.ratio}`).join(", ")}`);

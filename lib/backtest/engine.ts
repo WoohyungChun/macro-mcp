@@ -17,6 +17,8 @@ export interface Financials {
   ni: number;
   equity: number;
   liab: number;
+  gRev?: number; // revenue growth %, when given directly (quarterly data: YTD vs same period last year)
+  gOp?: number; // operating-profit growth %, same basis
 }
 
 export interface FilingEvent {
@@ -185,8 +187,8 @@ function scoreQuality(
       ex[c] = why.join(", ");
       continue;
     }
-    const g = f.revPrev > 0 ? (f.rev / f.revPrev - 1) * 100 : 0;
-    let og = f.opPrev > 0 ? (f.op / f.opPrev - 1) * 100 : f.op > 0 ? 100 : -100;
+    const g = f.gRev ?? (f.revPrev > 0 ? (f.rev / f.revPrev - 1) * 100 : 0);
+    let og = f.gOp ?? (f.opPrev > 0 ? (f.op / f.opPrev - 1) * 100 : f.op > 0 ? 100 : -100);
     og = Math.max(-100, Math.min(200, og));
     ok.push({ code: c, roe: (f.ni / f.equity) * 100, opm: (f.op / f.rev) * 100, debt, g, og });
   }
@@ -234,7 +236,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
         .slice(0, 15)
         .map(([c, s]) => ({ name: name(c), q: s.q }));
       qualityReport.push({
-        label: `유니버스 ${u.from} · FY${f.fy}`,
+        label: `유니버스 ${u.from} · 재무 ${f.fy}`,
         eligible: Object.keys(hit.scores).length,
         excluded: Object.keys(hit.excluded).length,
         top,
