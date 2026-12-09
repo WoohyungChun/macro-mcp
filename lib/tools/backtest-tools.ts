@@ -38,14 +38,15 @@ export function registerBacktestTools(server: McpServer) {
         kospi_n: z.number().int().min(10).max(400).default(200),
         kosdaq_n: z.number().int().min(0).max(300).default(150),
         variants: z.boolean().default(true).describe("Also rerun without stop rules / without the correlation filter"),
+        krx_parallel: z.number().int().min(4).max(40).default(24).describe("Concurrent KRX requests (lower it if KRX starts refusing)"),
         detail: z.enum(["summary", "full"]).default("full").describe("full adds daily NAV, all trades and weekly decisions as CSV"),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail }) => {
+    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel }) => {
       try {
         const keys = { krx: resolveKrxKey(), dart: resolveDartKey(), ecos: resolveEcosKey(), fred: resolveFredKey() };
-        const { input, report } = await buildInput(keys, { start, end, universeDates: universe_dates, kospiN: kospi_n, kosdaqN: kosdaq_n });
+        const { input, report } = await buildInput(keys, { start, end, universeDates: universe_dates, kospiN: kospi_n, kosdaqN: kosdaq_n, krxParallel: krx_parallel });
         const t = Date.now();
         const base = runBacktest(input);
         const runs: [string, EngineResult][] = [["규칙 그대로", base]];

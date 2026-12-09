@@ -394,6 +394,7 @@ export interface BuildOptions {
   universeDates: string[];
   kospiN: number;
   kosdaqN: number;
+  krxParallel?: number;
 }
 export interface BuildReport {
   timings: Record<string, number>;
@@ -452,103 +453,117 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
   const allCodes = Object.keys(stocks);
   lap("universe", t0);
 
-  // 2) prices for every weekday from the lookback start (holidays come back empty)
-  const t1 = Date.now();
+  // 2)-4) prices, DART and macro are independent, so they run at the same time
   const lookStart = shiftDays(o.start, -100);
-  const days = weekdays(lookStart, o.end);
-  const jobs = days.flatMap((d) => (["KOSPI", "KOSDAQ"] as Market[]).map((m) => ({ d, m })));
-  const snaps = await mapLimit(jobs, 12, (j) => krxDay(keys.krx, j.m, j.d));
-  const byDay = new Map<string, DaySnap[]>();
-  jobs.forEach((j, i) => {
-    if (!snaps[i].code.length) return;
-    if (!byDay.has(j.d)) byDay.set(j.d, []);
-    byDay.get(j.d)!.push(snaps[i]);
-  });
-  const dates = [...byDay.keys()].sort();
-  const want = new Set(allCodes);
-  const close: Record<string, (number | null)[]> = {};
-  const base: Record<string, (number | null)[]> = {};
-  for (const c of allCodes) {
-    close[c] = new Array(dates.length).fill(null);
-    base[c] = new Array(dates.length).fill(null);
-  }
-  dates.forEach((d, di) => {
-    for (const s of byDay.get(d)!) {
-      for (let i = 0; i < s.code.length; i++) {
-        const c = s.code[i];
-        if (!want.has(c)) continue;
-        if (Number.isFinite(s.close[i])) close[c][di] = s.close[i];
-        if (Number.isFinite(s.base[i])) base[c][di] = s.base[i];
-      }
+  const pricesStage = async () => {
+    // 2) prices for every weekday from the lookback start (holidays come back empty)
+    const t1 = Date.now();
+    const days = weekdays(lookStart, o.end);
+    const jobs = days.flatMap((d) => (["KOSPI", "KOSDAQ"] as Market[]).map((m) => ({ d, m })));
+    const snaps = await mapLimit(jobs, o.krxParallel ?? 24, (j) => krxDay(keys.krx, j.m, j.d));
+    const byDay = new Map<string, DaySnap[]>();
+    jobs.forEach((j, i) => {
+      if (!snaps[i].code.length) return;
+      if (!byDay.has(j.d)) byDay.set(j.d, []);
+      byDay.get(j.d)!.push(snaps[i]);
+    });
+    const dates = [...byDay.keys()].sort();
+    const want = new Set(allCodes);
+    const close: Record<string, (number | null)[]> = {};
+    const base: Record<string, (number | null)[]> = {};
+    for (const c of allCodes) {
+      close[c] = new Array(dates.length).fill(null);
+      base[c] = new Array(dates.length).fill(null);
     }
-  });
-  // Split / bonus-issue adjustment: on an ex-date KRX measures the day's change
-  // from an adjusted reference price, so base/previous close gives the factor.
-  const px: Record<string, (number | null)[]> = {};
-  const corporateActions: BuildReport["corporateActions"] = [];
-  for (const c of allCodes) {
-    const cl = close[c];
-    const adj: (number | null)[] = new Array(dates.length).fill(null);
-    let factor = 1;
-    let next: number | null = null; // index of the next later trading day with a price
-    for (let t = dates.length - 1; t >= 0; t--) {
-      if (cl[t] === null) continue;
-      if (next !== null) {
-        const b = base[c][next];
-        const ratio = b !== null ? b / (cl[t] as number) : 1;
-        if (Math.abs(ratio - 1) > 0.015 && ratio > 0.05 && ratio < 20) {
-          factor *= ratio;
-          if (dates[next] >= lookStart) corporateActions.push({ name: stocks[c].name, date: dates[next], ratio: Math.round(ratio * 1000) / 1000 });
+    dates.forEach((d, di) => {
+      for (const s of byDay.get(d)!) {
+        for (let i = 0; i < s.code.length; i++) {
+          const c = s.code[i];
+          if (!want.has(c)) continue;
+          if (Number.isFinite(s.close[i])) close[c][di] = s.close[i];
+          if (Number.isFinite(s.base[i])) base[c][di] = s.base[i];
         }
       }
-      adj[t] = (cl[t] as number) * factor;
-      next = t;
+    });
+    // Split / bonus-issue adjustment: on an ex-date KRX measures the day's change
+    // from an adjusted reference price, so base/previous close gives the factor.
+    const px: Record<string, (number | null)[]> = {};
+    const corporateActions: BuildReport["corporateActions"] = [];
+    for (const c of allCodes) {
+      const cl = close[c];
+      const adj: (number | null)[] = new Array(dates.length).fill(null);
+      let factor = 1;
+      let next: number | null = null; // index of the next later trading day with a price
+      for (let t = dates.length - 1; t >= 0; t--) {
+        if (cl[t] === null) continue;
+        if (next !== null) {
+          const b = base[c][next];
+          const ratio = b !== null ? b / (cl[t] as number) : 1;
+          if (Math.abs(ratio - 1) > 0.015 && ratio > 0.05 && ratio < 20) {
+            factor *= ratio;
+            if (dates[next] >= lookStart) corporateActions.push({ name: stocks[c].name, date: dates[next], ratio: Math.round(ratio * 1000) / 1000 });
+          }
+        }
+        adj[t] = (cl[t] as number) * factor;
+        next = t;
+      }
+      px[c] = adj;
     }
-    px[c] = adj;
-  }
-  lap("prices", t1);
+    lap("prices", t1);
+    return { dates, px, corporateActions };
 
-  // 3) DART: corp codes, financials, sectors, filings
-  const t2 = Date.now();
-  const cmap = await corpCodes(keys.dart);
-  const corps = allCodes.filter((c) => cmap.has(c)).map((c) => ({ code: c, corp: cmap.get(c)! }));
-  const corpToCode = new Map(corps.map((c) => [c.corp, c.code]));
-  const [fin, sec, events] = await Promise.all([
-    quarterlyFinancials(keys.dart, corps, o.start, o.end),
-    sectors(keys.dart, corps),
-    filings(keys.dart, corpToCode, shiftDays(o.start, -95), o.end),
-  ]);
+};
+  const dartStage = async () => {
+    // 3) DART: corp codes, financials, sectors, filings
+    const t2 = Date.now();
+    const cmap = await corpCodes(keys.dart);
+    const corps = allCodes.filter((c) => cmap.has(c)).map((c) => ({ code: c, corp: cmap.get(c)! }));
+    const corpToCode = new Map(corps.map((c) => [c.corp, c.code]));
+    const [fin, sec, events] = await Promise.all([
+      quarterlyFinancials(keys.dart, corps, o.start, o.end),
+      sectors(keys.dart, corps),
+      filings(keys.dart, corpToCode, shiftDays(o.start, -95), o.end),
+    ]);
+    lap("dart", t2);
+    return { fin, sec, events };
+
+};
+  const macroStage = async () => {
+    // 4) macro
+    const t3 = Date.now();
+    const iso = (s: string) => `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+    const fs = iso(shiftDays(o.start, -120));
+    const fe = iso(o.end);
+    const [dgs, hy, curve, kospiRows, rateRows] = await Promise.all([
+      fredObservations(keys.fred, "DGS10", { start: fs, end: fe, frequency: "w", sort: "asc", limit: 1000 }),
+      fredObservations(keys.fred, "BAMLH0A0HYM2", { start: fs, end: fe, frequency: "w", sort: "asc", limit: 1000 }),
+      fredObservations(keys.fred, "T10Y2Y", { start: fs, end: fe, frequency: "w", sort: "asc", limit: 1000 }),
+      ecosSearch(keys.ecos, "802Y001", "D", lookStart, o.end, ["0001000"], 1000),
+      ecosSearch(keys.ecos, "722Y001", "D", shiftDays(o.start, -200), o.end, ["0101000"], 1000),
+    ]);
+    const mapF = (a: { date: string; value: string }[]) => new Map(a.map((x) => [x.date, Number(x.value)]));
+    const H = mapF(hy);
+    const C = mapF(curve);
+    const macro: MacroWeek[] = dgs
+      .filter((x) => H.has(x.date) && C.has(x.date))
+      .map((x) => ({ weekEnd: x.date, dgs10: Number(x.value), hy: H.get(x.date)!, t10y2y: C.get(x.date)! }));
+    const kospi: Record<string, number> = {};
+    for (const r of kospiRows) if (r.TIME && r.DATA_VALUE) kospi[String(r.TIME)] = Number(r.DATA_VALUE);
+    const hikes: string[] = [];
+    let last = NaN;
+    for (const r of rateRows) {
+      const v = Number(r.DATA_VALUE);
+      if (Number.isFinite(last) && v > last) hikes.push(String(r.TIME));
+      if (Number.isFinite(v)) last = v;
+    }
+    lap("macro", t3);
+    return { macro, kospi, hikes };
+};
+  const [P, Dd, Mm] = await Promise.all([pricesStage(), dartStage(), macroStage()]);
+  const { dates, px, corporateActions } = P;
+  const { fin, sec, events } = Dd;
+  const { macro, kospi, hikes } = Mm;
   for (const c of allCodes) stocks[c].sector = sec[c] ?? "?";
-  lap("dart", t2);
-
-  // 4) macro
-  const t3 = Date.now();
-  const iso = (s: string) => `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
-  const fs = iso(shiftDays(o.start, -120));
-  const fe = iso(o.end);
-  const [dgs, hy, curve, kospiRows, rateRows] = await Promise.all([
-    fredObservations(keys.fred, "DGS10", { start: fs, end: fe, frequency: "w", sort: "asc", limit: 1000 }),
-    fredObservations(keys.fred, "BAMLH0A0HYM2", { start: fs, end: fe, frequency: "w", sort: "asc", limit: 1000 }),
-    fredObservations(keys.fred, "T10Y2Y", { start: fs, end: fe, frequency: "w", sort: "asc", limit: 1000 }),
-    ecosSearch(keys.ecos, "802Y001", "D", lookStart, o.end, ["0001000"], 1000),
-    ecosSearch(keys.ecos, "722Y001", "D", shiftDays(o.start, -200), o.end, ["0101000"], 1000),
-  ]);
-  const mapF = (a: { date: string; value: string }[]) => new Map(a.map((x) => [x.date, Number(x.value)]));
-  const H = mapF(hy);
-  const C = mapF(curve);
-  const macro: MacroWeek[] = dgs
-    .filter((x) => H.has(x.date) && C.has(x.date))
-    .map((x) => ({ weekEnd: x.date, dgs10: Number(x.value), hy: H.get(x.date)!, t10y2y: C.get(x.date)! }));
-  const kospi: Record<string, number> = {};
-  for (const r of kospiRows) if (r.TIME && r.DATA_VALUE) kospi[String(r.TIME)] = Number(r.DATA_VALUE);
-  const hikes: string[] = [];
-  let last = NaN;
-  for (const r of rateRows) {
-    const v = Number(r.DATA_VALUE);
-    if (Number.isFinite(last) && v > last) hikes.push(String(r.TIME));
-    if (Number.isFinite(v)) last = v;
-  }
-  lap("macro", t3);
   timings.total = Math.round((Date.now() - t0) / 100) / 10;
 
   const input: EngineInput = {
