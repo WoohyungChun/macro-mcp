@@ -4,12 +4,13 @@
 Vercel에 배포하고 아래 주소를 Claude 커넥터로 등록하면 됩니다.
 
 ```
-https://<your-project>.vercel.app/api/mcp?ecos_key=ECOS_KEY&fred_key=FRED_KEY&krx_key=KRX_KEY
+https://<your-project>.vercel.app/api/mcp?ecos_key=ECOS_KEY&fred_key=FRED_KEY&krx_key=KRX_KEY&dart_key=DART_KEY
 ```
 
 - ECOS 키: https://ecos.bok.or.kr/api (무료)
 - FRED 키: https://fred.stlouisfed.org/docs/api/api_key.html (무료)
 - KRX 키: https://openapi.krx.co.kr (무료). 키 발급 후 '유가증권 일별매매정보', '코스닥 일별매매정보' 서비스 이용신청이 승인되어야 합니다.
+- DART 키: https://opendart.fss.or.kr (무료). `fund_backtest`에만 쓰입니다.
 - 키는 서버에 저장되지 않고 요청마다 따로 쓰입니다. 커넥터 주소에 키가 들어 있으니 주소를 공유하지 마세요.
 
 ## 도구
@@ -26,6 +27,7 @@ https://<your-project>.vercel.app/api/mcp?ecos_key=ECOS_KEY&fred_key=FRED_KEY&kr
 | `krx_risk_compare` | 여러 종목 변동성·낙폭 비교와 수익률 상관계수 |
 | `krx_daily_closes` | 여러 종목 일별 종가(또는 시가총액) CSV 표 — 백테스트용, 한 번에 평일 80일·60종목 |
 | `krx_market_snapshot` | 코스피·코스닥 상승률/하락률/거래대금/시총 순위 |
+| `fund_backtest` | 퀄리티 롱온리 펀드 백테스트를 서버에서 계산 (KOSPI 상위 200 + KOSDAQ 상위 150 시총 근사, 1~4분 소요, 모의) |
 | `macro_key_status` | 키 연결 확인 |
 
 구조는 procpalee/OpenDART-MCP-Server(MIT)의 Next.js + mcp-handler 방식을 따랐습니다.

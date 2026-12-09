@@ -2,7 +2,7 @@
   "regions": ["icn1"],
   "functions": {
     "app/api/[transport]/route.ts": {
-      "maxDuration": 60
+      "maxDuration": 300
     }
   }
 }

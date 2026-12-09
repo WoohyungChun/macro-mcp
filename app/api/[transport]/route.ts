@@ -11,7 +11,7 @@ const mcpHandler = createMcpHandler(
   },
   {
     basePath: "/api",
-    maxDuration: 60,
+    maxDuration: 300,
     // Request URLs carry API keys, so detailed request logging stays off.
     verboseLogs: false,
   }
@@ -24,6 +24,7 @@ async function handler(req: Request) {
       ecosKey: url.searchParams.get("ecos_key") ?? undefined,
       fredKey: url.searchParams.get("fred_key") ?? undefined,
       krxKey: url.searchParams.get("krx_key") ?? undefined,
+      dartKey: url.searchParams.get("dart_key") ?? undefined,
     },
     () => mcpHandler(req)
   );

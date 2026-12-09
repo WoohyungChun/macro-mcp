@@ -5,13 +5,14 @@ import { registerDashboardTools } from "./dashboard";
 import { registerEcosTools } from "./ecos-tools";
 import { registerFredTools } from "./fred-tools";
 import { registerKrxTools } from "./krx-tools";
+import { registerBacktestTools } from "./backtest-tools";
 
 function registerStatusTool(server: McpServer) {
   server.registerTool(
     "macro_key_status",
     {
       title: "API 키 연결 상태 (Key status)",
-      description: "Check whether the ECOS, FRED and KRX API keys were provided in the connector URL.",
+      description: "Check whether the ECOS, FRED, KRX and DART API keys were provided in the connector URL.",
       inputSchema: {},
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
@@ -22,6 +23,7 @@ function registerStatusTool(server: McpServer) {
           `한국은행 ECOS: ${s.ecos ? "연결됨" : "키 없음 (URL에 ecos_key=... 추가)"}`,
           `FRED: ${s.fred ? "연결됨" : "키 없음 (URL에 fred_key=... 추가)"}`,
           `KRX 주가: ${s.krx ? "연결됨" : "키 없음 (URL에 krx_key=... 추가)"}`,
+          `OpenDART (백테스트용): ${s.dart ? "연결됨" : "키 없음 (URL에 dart_key=... 추가)"}`,
         ].join("\n")
       );
     }
@@ -34,4 +36,5 @@ export function registerAllTools(server: McpServer) {
   registerEcosTools(server);
   registerFredTools(server);
   registerKrxTools(server);
+  registerBacktestTools(server);
 }

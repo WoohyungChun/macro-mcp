@@ -7,6 +7,7 @@ interface RequestKeys {
   ecosKey?: string;
   fredKey?: string;
   krxKey?: string;
+  dartKey?: string;
 }
 
 const requestContext = new AsyncLocalStorage<RequestKeys>();
@@ -17,6 +18,7 @@ export function runWithRequestKeys<T>(keys: RequestKeys, fn: () => T): T {
       ecosKey: keys.ecosKey || undefined,
       fredKey: keys.fredKey || undefined,
       krxKey: keys.krxKey || undefined,
+      dartKey: keys.dartKey || undefined,
     },
     fn
   );
@@ -52,11 +54,22 @@ export function resolveKrxKey(toolKey?: string): string {
   return key;
 }
 
-export function keyStatus(): { ecos: boolean; fred: boolean; krx: boolean } {
+export function resolveDartKey(toolKey?: string): string {
+  const key = toolKey || requestContext.getStore()?.dartKey || process.env.DART_API_KEY;
+  if (!key) {
+    throw new Error(
+      "OpenDART API 키가 없습니다. opendart.fss.or.kr 에서 발급받은 인증키를 커넥터 URL에 &dart_key=발급키 로 붙이세요. / DART API key missing: append dart_key=YOUR_KEY to the connector URL."
+    );
+  }
+  return key;
+}
+
+export function keyStatus(): { ecos: boolean; fred: boolean; krx: boolean; dart: boolean } {
   const store = requestContext.getStore();
   return {
     ecos: !!(store?.ecosKey || process.env.ECOS_API_KEY),
     fred: !!(store?.fredKey || process.env.FRED_API_KEY),
     krx: !!(store?.krxKey || process.env.KRX_API_KEY),
+    dart: !!(store?.dartKey || process.env.DART_API_KEY),
   };
 }
