@@ -117,9 +117,9 @@ export interface EngineResult {
   quality: { label: string; eligible: number; excluded: number; top: { name: string; q: number }[] }[];
 }
 
-const BUY = 0.001;
-const SELL = 0.002;
-const MIN_VOL = 0.05; // annualized 20-day volatility below this = price pinned
+export const BUY = 0.001;
+export const SELL = 0.002;
+export const MIN_VOL = 0.05; // annualized 20-day volatility below this = price pinned
 
 function toDate(s: string): Date {
   return new Date(Date.UTC(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8)));
@@ -132,10 +132,10 @@ function isoWeek(s: string): string {
   const wk = 1 + Math.round(((d.getTime() - firstThu.getTime()) / 86400000 - 3 + ((firstThu.getUTCDay() + 6) % 7)) / 7);
   return `${d.getUTCFullYear()}-${wk}`;
 }
-const dayDiff = (a: string, b: string) => Math.round((toDate(a).getTime() - toDate(b).getTime()) / 86400000);
+export const dayDiff = (a: string, b: string) => Math.round((toDate(a).getTime() - toDate(b).getTime()) / 86400000);
 const r1 = (x: number) => Math.round(x * 10) / 10;
 
-function stdev(x: number[]): number {
+export function stdev(x: number[]): number {
   const m = x.reduce((a, b) => a + b, 0) / x.length;
   return Math.sqrt(x.reduce((a, b) => a + (b - m) ** 2, 0) / (x.length - 1));
 }
@@ -171,7 +171,7 @@ interface Quality {
 
 // Percentile-rank quality score (max 60), computed among the names in one
 // universe that pass the exclusion rules, with one fiscal year's numbers.
-function scoreQuality(
+export function scoreQuality(
   codes: string[],
   fin: Record<string, Financials>,
   excluded: Record<string, string>

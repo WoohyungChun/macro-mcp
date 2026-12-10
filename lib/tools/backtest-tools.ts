@@ -4,6 +4,7 @@ import { resolveDartKey, resolveEcosKey, resolveFredKey, resolveKrxKey } from "@
 import { errorResult, mdTable, textResult } from "@/lib/http";
 import { attribution, runBacktest, stats, type EngineResult } from "@/lib/backtest/engine";
 import { buildInput, sectorLabel } from "@/lib/backtest/data";
+import { runTrading } from "@/lib/backtest/trading";
 
 const ymd = z.string().regex(/^\d{8}$/);
 const csv = (v: unknown) => {
@@ -31,7 +32,7 @@ export function registerBacktestTools(server: McpServer) {
         "annualized 20-day volatility under 5% (price pinned) is left out; a holding whose prices end (delisted) is settled at its last price; total ≥45, up to 10 names, skip correlation ≥0.85;",
         "inverse 20-day volatility weights, 20% name cap, 30% sector cap (KSIC 3-digit from DART);",
         "macro signals set equity exposure 90/75/55%; -15% stop, NAV -10% halves every holding;",
-        "weekly rebalance on the first trading day of each week at the prior close, 2%p band; costs 0.1%/0.2%.",
+        "rebalance on the first trading day of each month by default (week or quarter selectable) at the prior close, 2%p band; costs 0.1%/0.2%.",
         "Needs krx_key, dart_key, ecos_key and fred_key in the connector URL. Takes 1–4 minutes. Paper trading only.",
       ].join(" "),
       inputSchema: {
@@ -42,24 +43,26 @@ export function registerBacktestTools(server: McpServer) {
         kosdaq_n: z.number().int().min(0).max(300).default(150),
         variants: z.boolean().default(true).describe("Also rerun without stop rules / without the correlation filter"),
         krx_parallel: z.number().int().min(4).max(40).default(24).describe("Concurrent KRX requests (lower it if KRX starts refusing)"),
+        rebalance: z.enum(["week", "month", "quarter"]).default("month").describe("Rebalance frequency of the base run (the live fund uses month)"),
+        trading: z.boolean().default(false).describe("Also compare daily signal trading: technical only / + disclosures / + macro / + quality top 60 (stop -15%, 10 slots, equal weight)"),
         matrix: z.boolean().default(false).describe("Also run a grid: per-name stop -5/-10/-15/-20%/none × rebalance weekly/monthly/quarterly (NAV -10% rule kept), plus a no-stop-no-NAV-rule row"),
         event_budget_sec: z.number().int().min(10).max(200).default(100).describe("Seconds allowed for reading supply-contract filings; the rest stay unscored"),
         detail: z.enum(["summary", "full"]).default("full").describe("full adds daily NAV, all trades and weekly decisions as CSV"),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix }) => {
+    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading }) => {
       try {
         const keys = { krx: resolveKrxKey(), dart: resolveDartKey(), ecos: resolveEcosKey(), fred: resolveFredKey() };
         const { input, report } = await buildInput(keys, { start, end, universeDates: universe_dates, kospiN: kospi_n, kosdaqN: kosdaq_n, krxParallel: krx_parallel, eventBudgetMs: event_budget_sec * 1000 });
         const t = Date.now();
-        const base = runBacktest(input);
+        const base = runBacktest(input, { rebalance });
         const runs: [string, EngineResult][] = [["규칙 그대로", base]];
         if (variants) {
-          runs.push(["손절·NAV규칙 끔", runBacktest(input, { noStop: true })]);
-          runs.push(["상관필터 끔", runBacktest(input, { noCorr: true })]);
-          runs.push(["둘 다 끔", runBacktest(input, { noStop: true, noCorr: true })]);
-          runs.push(["5%·공급계약 공시 끔", runBacktest(input, { noExtra: true })]);
+          runs.push(["손절·NAV규칙 끔", runBacktest(input, { rebalance, noStop: true })]);
+          runs.push(["상관필터 끔", runBacktest(input, { rebalance, noCorr: true })]);
+          runs.push(["둘 다 끔", runBacktest(input, { rebalance, noStop: true, noCorr: true })]);
+          runs.push(["5%·공급계약 공시 끔", runBacktest(input, { rebalance, noExtra: true })]);
         }
         let grid: string[] = [];
         if (matrix) {
@@ -85,6 +88,34 @@ export function registerBacktestTools(server: McpServer) {
             tbl("거래 건수 (손절 건수)", (c) => `${c.n} (${c.stops})`),
           ];
         }
+        let trade: string[] = [];
+        if (trading) {
+          const rows: (string | number)[][] = [];
+          const add = (label: string, navs: number[], n: number, hold: string, win: string) => {
+            const s = stats(navs);
+            rows.push([label, s.ret, s.mdd, s.vol, s.sharpe, n, hold, win]);
+          };
+          const mb = runBacktest(input, { rebalance: "month" });
+          const sells = mb.trades.filter((x) => x.side === "매도" && x.pnl !== null);
+          add("월간 퀄리티 리밸런싱 (현재 기준)", mb.nav.map((x) => x.nav), mb.trades.length, "-", `${Math.round((sells.filter((x) => (x.pnl ?? 0) > 0).length / Math.max(1, sells.length)) * 1000) / 10}`);
+          const tv: [string, Parameters<typeof runTrading>[1]][] = [
+            ["트레이딩: 기술적 추세만", {}],
+            ["트레이딩: 기술 + 공시", { events: true }],
+            ["트레이딩: 기술 + 공시 + 매크로", { events: true, macro: true }],
+            ["트레이딩: 기술 + 공시 + 매크로 + 퀄리티 상위 60", { events: true, macro: true, quality: true }],
+          ];
+          for (const [label, op] of tv) {
+            const r = runTrading(input, op);
+            add(label, r.nav.map((x) => x.nav), r.trades.length, String(r.avgHoldDays), String(r.winRate));
+          }
+          const ks2 = stats(base.nav.map((x) => x.kospi));
+          rows.push(["KOSPI", ks2.ret, ks2.mdd, ks2.vol, ks2.sharpe, "-", "-", "-"]);
+          trade = [
+            `\n### 리밸런싱 vs 신호 트레이딩 (종목 손절 -15%, 매수 0.1%·매도 0.2%)`,
+            mdTable(["전략", "수익률 %", "MDD %", "변동성 %", "샤프", "거래", "평균 보유일(거래일)", "승률 %"], rows),
+            `트레이딩 규칙: 매일 종가에 판단. 진입 = 종가 > 20일선 > 60일선, 20일 수익률 > 0, RSI14 < 75, 변동성 5% 이상, 60일 수익률 순으로 최대 10종목 균등(매크로 노출 ÷ 10). 청산 = 20일선 이탈, -15% 손절, (공시 층) 제외 공시·-10점 이하 새 악재, (매크로 층) 노출 초과분 약한 종목부터. 판 종목은 10거래일 재매수 금지.`,
+          ];
+        }
         report.timings.engine = Math.round((Date.now() - t) / 100) / 10;
 
         const nav = base.nav;
@@ -108,6 +139,7 @@ export function registerBacktestTools(server: McpServer) {
         const sells = base.trades.filter((x) => x.side === "매도").reduce((a, x) => a + x.amount, 0);
         const buys = base.trades.filter((x) => x.side === "매수").reduce((a, x) => a + x.amount, 0);
         const avgNav = nav.reduce((a, x) => a + x.nav, 0) / nav.length;
+        out.push(...trade);
         out.push(...grid);
         out.push(
           `평균 투자비중 ${((inv.reduce((a, b) => a + b, 0) / inv.length) * 100).toFixed(1)}% · 손절 ${base.trades.filter((x) => x.reason.startsWith("손절")).length}건 · 상장폐지 정리 ${base.trades.filter((x) => x.reason.startsWith("상장폐지")).length}건 · 공시 제외 매도 ${base.trades.filter((x) => x.reason.startsWith("공시 제외")).length}건 · NAV 규칙 ${new Set(base.trades.filter((x) => x.reason.startsWith("NAV")).map((x) => x.date)).size}회 · 회전율 ${(sells / avgNav).toFixed(1)}배 · 비용 ${won(buys * 0.001 + sells * 0.002)}원`
