@@ -39,6 +39,16 @@ function build(items: Item[]): { KOSPI: DaySnap; KOSDAQ: DaySnap } {
   return { KOSPI: snap(acc.KOSPI), KOSDAQ: snap(acc.KOSDAQ) };
 }
 
+// 공공데이터포털 also limits requests per second: start at most one request every FSC_GAP_MS.
+const FSC_GAP_MS = 110;
+let nextSlot = 0;
+async function pace() {
+  const now = Date.now();
+  const at = Math.max(now, nextSlot);
+  nextSlot = at + FSC_GAP_MS;
+  if (at > now) await new Promise((r) => setTimeout(r, at - now));
+}
+
 const inflight = new Map<string, Promise<{ KOSPI: DaySnap; KOSDAQ: DaySnap } | "empty">>();
 
 // Both markets of one day in one call. "empty" = no rows that day (holiday, or not yet published).
@@ -55,13 +65,21 @@ export function fscDay(key: string, date: string): Promise<{ KOSPI: DaySnap; KOS
     u.searchParams.set("pageNo", "1");
     u.searchParams.set("basDt", date);
     let last = "";
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 6; attempt++) {
       try {
+        await pace();
         const res = await fetch(u.toString(), { signal: AbortSignal.timeout(30000) });
         const text = await res.text();
+        // Too many requests in a second: wait and try again.
+        if (text.includes("PER_SECOND") || res.status === 429) {
+          last = `공공데이터포털 초당 호출 제한 (${date})`;
+          await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+          continue;
+        }
         if (text.includes("SERVICE_KEY_IS_NOT_REGISTERED") || text.includes("SERVICE_ACCESS_DENIED"))
           throw new Error("공공데이터포털 인증 실패: fsc_key(Encoding 키)와 '금융위원회_주식시세정보' 활용신청을 확인하세요.");
-        if (text.includes("LIMITED_NUMBER_OF_SERVICE_REQUESTS")) throw new Error("공공데이터포털 하루 호출 한도(10,000건)를 넘었습니다.");
+        if (text.includes("LIMITED_NUMBER_OF_SERVICE_REQUESTS"))
+          throw new Error(`공공데이터포털 호출 한도 초과 응답: ${text.replace(/\s+/g, " ").slice(0, 200)}`);
         const j = JSON.parse(text) as { response?: { header?: { resultCode?: string; resultMsg?: string }; body?: { items?: { item?: Item[] | Item } | "" } } };
         const code = j.response?.header?.resultCode;
         if (code !== "00") {

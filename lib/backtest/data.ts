@@ -426,7 +426,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
     const t1 = Date.now();
     const days = weekdays(lookStart, o.end);
     const jobs = days.flatMap((d) => (["KOSPI", "KOSDAQ"] as Market[]).map((m) => ({ d, m })));
-    const snaps = await mapLimit(jobs, o.krxParallel ?? 24, (j) => daySnap(keys, j.m, j.d, src));
+    const snaps = await mapLimit(jobs, keys.fsc && src !== "krx" ? 6 : o.krxParallel ?? 24, (j) => daySnap(keys, j.m, j.d, src));
     // A day with one market filled and the other empty is a KRX hiccup, not a holiday: ask again.
     const filled = new Set(jobs.filter((_, i) => snaps[i].code.length).map((j) => j.d));
     const redo = jobs.map((j, i) => i).filter((i) => !snaps[i].code.length && filled.has(jobs[i].d));
