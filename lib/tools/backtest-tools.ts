@@ -45,6 +45,7 @@ export function registerBacktestTools(server: McpServer) {
         krx_parallel: z.number().int().min(4).max(40).default(24).describe("Concurrent KRX requests (lower it if KRX starts refusing)"),
         price_source: z.enum(["auto", "fsc", "krx", "marcap"]).default("auto").describe("Daily prices: auto = 공공데이터포털 금융위원회_주식시세정보 (fsc_key in the connector URL; data from 2020-01-02) with KRX for days not yet published, or KRX only when there is no fsc_key; fsc / krx = that source only; marcap = the old GitHub dataset"),
         rebalance: z.enum(["week", "month", "quarter"]).default("month").describe("Rebalance frequency of the base run (the live fund uses month)"),
+        prelim_test: z.boolean().default(false).describe("Also read preliminary earnings filings (영업(잠정)실적) and compare: off / faster TTM financials / operating-profit momentum score / both. Takes longer: give event_budget_sec 150-180"),
         weighting_test: z.boolean().default(false).describe("Also compare weighting (inverse volatility / equal / score) × diversification (correlation filter / max 2 names per sector / both), using the base run's rebalance and the -15% stop"),
         trading: z.boolean().default(false).describe("Also compare daily signal trading: technical only / + disclosures / + macro / + quality top 60 (stop -15%, 10 slots, equal weight)"),
         matrix: z.boolean().default(false).describe("Also run a grid: per-name stop -5/-10/-15/-20%/none × rebalance weekly/monthly/quarterly (NAV -10% rule kept), plus a no-stop-no-NAV-rule row"),
@@ -53,10 +54,10 @@ export function registerBacktestTools(server: McpServer) {
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test }) => {
+    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test }) => {
       try {
         const keys = { krx: resolveKrxKey(), dart: resolveDartKey(), ecos: resolveEcosKey(), fred: resolveFredKey(), fsc: optionalFscKey() };
-        const { input, report } = await buildInput(keys, { start, end, universeDates: universe_dates, kospiN: kospi_n, kosdaqN: kosdaq_n, krxParallel: krx_parallel, eventBudgetMs: event_budget_sec * 1000, priceSource: price_source });
+        const { input, report } = await buildInput(keys, { start, end, universeDates: universe_dates, kospiN: kospi_n, kosdaqN: kosdaq_n, krxParallel: krx_parallel, eventBudgetMs: event_budget_sec * 1000, priceSource: price_source, prelim: prelim_test });
         const t = Date.now();
         const base = runBacktest(input, { rebalance });
         const runs: [string, EngineResult][] = [["규칙 그대로", base]];
@@ -88,6 +89,26 @@ export function registerBacktestTools(server: McpServer) {
             tbl("최대낙폭 MDD %", (c) => c.mdd),
             tbl("샤프", (c) => c.sharpe),
             tbl("거래 건수 (손절 건수)", (c) => `${c.n} (${c.stops})`),
+          ];
+        }
+        let ptest: string[] = [];
+        if (prelim_test) {
+          const rows: (string | number)[][] = [];
+          for (const [label, op] of [
+            ["잠정실적 안 씀 (현재)", {}],
+            ["재무 반영만 앞당김", { prelimFin: true }],
+            ["이익 모멘텀 점수만", { prelimScore: true }],
+            ["둘 다", { prelimFin: true, prelimScore: true }],
+          ] as [string, Parameters<typeof runBacktest>[1]][]) {
+            const r = runBacktest(input, { rebalance, ...op });
+            const st = stats(r.nav.map((x) => x.nav));
+            rows.push([label, st.ret, st.mdd, st.vol, st.sharpe, r.trades.length]);
+          }
+          const es = report.eventStats;
+          ptest = [
+            `\n### 잠정실적 활용 비교 (리밸런싱 ${rebalance}, 손절 -15%)`,
+            mdTable(["설정", "수익률 %", "MDD %", "변동성 %", "샤프", "거래"], rows),
+            `잠정실적 공시: 원문 확인 ${es.prelimRead ?? 0}건 · 숫자 읽음 ${es.prelimParsed ?? 0}건 · 시간 제한으로 생략 ${es.prelimSkipped ?? 0}건. 이익 모멘텀 점수(90일): 영업이익 적자전환 -10, 전년 동기 대비 -30% 이하 -5, +30% 이상 +5, 흑자전환 +5.`,
           ];
         }
         let wtest: string[] = [];
@@ -158,6 +179,7 @@ export function registerBacktestTools(server: McpServer) {
         const sells = base.trades.filter((x) => x.side === "매도").reduce((a, x) => a + x.amount, 0);
         const buys = base.trades.filter((x) => x.side === "매수").reduce((a, x) => a + x.amount, 0);
         const avgNav = nav.reduce((a, x) => a + x.nav, 0) / nav.length;
+        out.push(...ptest);
         out.push(...wtest);
         out.push(...trade);
         out.push(...grid);

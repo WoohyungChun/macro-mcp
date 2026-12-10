@@ -357,6 +357,7 @@ export interface BuildOptions {
   krxParallel?: number;
   eventBudgetMs?: number;
   priceSource?: PriceSource;
+  prelim?: boolean; // also read preliminary earnings filings
 }
 export interface BuildReport {
   timings: Record<string, number>;
@@ -492,10 +493,10 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
     const [fin, sec, ev] = await Promise.all([
       quarterlyFinancials(keys.dart, corps, o.start, o.end),
       sectors(keys.dart, corps),
-      corpEvents(keys.dart, corps, shiftDays(o.start, -200), o.end, o.eventBudgetMs ?? 100000),
+      corpEvents(keys.dart, corps, shiftDays(o.start, -200), o.end, o.eventBudgetMs ?? 100000, !!o.prelim),
     ]);
     lap("dart", t2);
-    return { fin, sec, events: ev.events, eventStats: ev.stats };
+    return { fin, sec, events: ev.events, eventStats: ev.stats, prelims: ev.prelims };
 
 };
   const macroStage = async () => {
@@ -531,7 +532,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
 };
   const [P, Dd, Mm] = await Promise.all([pricesStage(), dartStage(), macroStage()]);
   const { dates, px, corporateActions } = P;
-  const { fin, sec, events, eventStats } = Dd;
+  const { fin, sec, events, eventStats, prelims } = Dd;
   const { macro, kospi, hikes } = Mm;
   // Every day the KOSPI index traded must have KRX prices; otherwise the run would silently skip days.
   const have = new Set(dates);
@@ -559,6 +560,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
     macro,
     hikes,
     kospi,
+    prelims,
     start: o.start,
     end: o.end,
   };

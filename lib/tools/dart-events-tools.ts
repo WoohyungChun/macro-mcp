@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { resolveDartKey } from "@/lib/context";
 import { errorResult, mdTable, textResult } from "@/lib/http";
-import { marketEvents } from "@/lib/backtest/events";
+import { docText, marketEvents, parsePrelim } from "@/lib/backtest/events";
 
 const ymd = z.string().regex(/^\d{8}$/);
 const ORDER = { block: 0, release: 1, score: 2, ref: 3 } as const;
@@ -71,6 +71,40 @@ export function registerDartEventTools(server: McpServer) {
           );
         out.push("\n점수는 공시일 다음 날부터 90일간, 제외는 표시된 기간 동안(해제 공시가 나오면 그때까지) 적용합니다. 공시 데이터 정리이며 투자 조언이 아닙니다.");
         return textResult(out.join("\n"));
+      } catch (e) {
+        return errorResult(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "dart_document",
+    {
+      title: "공시 원문 텍스트 (DART filing text)",
+      description:
+        "Plain text of one DART filing by receipt number (rcept_no, 14 digits), for checking how a filing is laid out. Also shows how the backtest reads it as preliminary earnings (영업(잠정)실적: this quarter / same quarter last year for revenue, operating profit, net income).",
+      inputSchema: {
+        rcept_no: z.string().regex(/^\d{14}$/),
+        max_chars: z.number().int().min(200).max(20000).default(4000),
+        from_text: z.string().optional().describe("Start the excerpt at the first occurrence of this text (e.g. 단위)"),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    async ({ rcept_no, max_chars, from_text }) => {
+      try {
+        const t = await docText(resolveDartKey(), rcept_no);
+        if (!t) return textResult(`원문을 받지 못했습니다 (${rcept_no}).`);
+        const at = from_text ? Math.max(0, t.indexOf(from_text)) : 0;
+        const p = parsePrelim(t);
+        return textResult(
+          [
+            `## 공시 원문 ${rcept_no} (전체 ${t.length}자, ${at}번째 글자부터)`,
+            "```",
+            t.slice(at, at + max_chars),
+            "```",
+            `잠정실적으로 읽은 값: ${p ? JSON.stringify(p) : "읽지 못함"}`,
+          ].join("\n")
+        );
       } catch (e) {
         return errorResult(e);
       }

@@ -33,6 +33,20 @@ export interface FilingEvent {
   title: string;
 }
 
+export interface PrelimLineInput {
+  cur: number;
+  yoy: number | null;
+  yoyPct: number | null;
+}
+export interface PrelimInput {
+  code: string;
+  date: string;
+  quarter: number; // year*4 + q-1
+  rev?: PrelimLineInput;
+  op?: PrelimLineInput;
+  ni?: PrelimLineInput;
+}
+
 export interface MacroWeek {
   weekEnd: string; // YYYY-MM-DD
   dgs10: number;
@@ -51,6 +65,7 @@ export interface EngineInput {
   macro: MacroWeek[];
   hikes: string[]; // YYYYMMDD dates the Korean base rate went up
   kospi: Record<string, number>; // YYYYMMDD -> index close
+  prelims?: PrelimInput[]; // preliminary earnings filings (영업(잠정)실적), when collected
   start: string; // base date: NAV is 1e8 at this close, first rebalance on the next trading day
   end: string;
 }
@@ -63,7 +78,9 @@ export interface EngineOptions {
   navRule?: boolean; // NAV -10% from the peak halves every holding (default true)
   rebalance?: "week" | "month" | "quarter"; // how often the portfolio is rebuilt (default week)
   weighting?: "invvol" | "equal" | "score"; // inverse 20-day volatility (default), equal, or by total score
-  diversify?: "corr" | "sector2" | "both"; // correlation ≥0.85 filter (default), at most 2 names per sector, or both
+  diversify?: "corr" | "sector2" | "both";
+  prelimFin?: boolean; // apply preliminary earnings to trailing-12-month income before the periodic report
+  prelimScore?: boolean; // score operating-profit momentum from preliminary earnings // correlation ≥0.85 filter (default), at most 2 names per sector, or both
   capital?: number;
 }
 
@@ -236,20 +253,52 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
   // Quality cache per (universe, fiscal year)
   const qCache = new Map<string, ReturnType<typeof scoreQuality>>();
   const qualityReport: EngineResult["quality"] = [];
+  const fyQuarter = (fy: string): number => {
+    const m = /(\d{4})\s*(1분기|반기|3분기|연간)/.exec(fy);
+    if (!m) return -1;
+    return +m[1] * 4 + ({ "1분기": 0, 반기: 1, "3분기": 2, 연간: 3 } as Record<string, number>)[m[2]];
+  };
+  const prelimBy = new Map<string, PrelimInput[]>();
+  for (const p of input.prelims ?? []) (prelimBy.get(p.code) ?? prelimBy.set(p.code, []).get(p.code)!).push(p);
+  // Financial data as of a decision date: the periodic report in force, plus the next quarter's preliminary
+  // earnings filed before that date (TTM + this quarter - same quarter last year).
+  function finAt(f: EngineInput["financials"][number], dec: string): { data: Record<string, Financials>; n: number } {
+    if (!opts.prelimFin || !input.prelims?.length) return { data: f.data, n: 0 };
+    const fq = fyQuarter(f.fy);
+    let n = 0;
+    const data: Record<string, Financials> = { ...f.data };
+    for (const [c, list] of prelimBy) {
+      const base = f.data[c];
+      if (!base) continue;
+      const p = list.filter((x) => x.quarter === fq + 1 && x.date < dec).sort((a, b) => (a.date < b.date ? 1 : -1))[0];
+      if (!p) continue;
+      const adj = { ...base };
+      if (p.rev && p.rev.yoy !== null) adj.rev = base.rev + p.rev.cur - p.rev.yoy;
+      if (p.op && p.op.yoy !== null) adj.op = base.op + p.op.cur - p.op.yoy;
+      if (p.ni && p.ni.yoy !== null) adj.ni = base.ni + p.ni.cur - p.ni.yoy;
+      if (p.rev?.yoyPct !== null && p.rev?.yoyPct !== undefined) adj.gRev = p.rev.yoyPct;
+      if (p.op?.yoyPct !== null && p.op?.yoyPct !== undefined) adj.gOp = p.op.yoyPct;
+      data[c] = adj;
+      n++;
+    }
+    return { data, n };
+  }
+
   function qualityFor(dec: string) {
     const u = [...input.universes].filter((x) => x.from <= dec).pop() ?? input.universes[0];
     const f = [...input.financials].filter((x) => x.from <= dec).pop() ?? input.financials[0];
-    const key = `${u.from}|${f.fy}`;
+    const fin = finAt(f, dec);
+    const key = fin.n ? `${u.from}|${f.fy}|${dec}` : `${u.from}|${f.fy}`;
     let hit = qCache.get(key);
     if (!hit) {
-      hit = scoreQuality(u.codes, f.data, input.excluded);
+      hit = scoreQuality(u.codes, fin.data, input.excluded);
       qCache.set(key, hit);
       const top = Object.entries(hit.scores)
         .sort((a, b) => b[1].q - a[1].q)
         .slice(0, 15)
         .map(([c, s]) => ({ name: name(c), q: s.q }));
-      qualityReport.push({
-        label: `유니버스 ${u.from} · 재무 ${f.fy}`,
+      if (!fin.n || !qualityReport.some((x) => x.label.startsWith(`유니버스 ${u.from} · 재무 ${f.fy}`))) qualityReport.push({
+        label: `유니버스 ${u.from} · 재무 ${f.fy}${fin.n ? ` (+잠정실적 ${fin.n}곳)` : ""}`,
         eligible: Object.keys(hit.scores).length,
         excluded: Object.keys(hit.excluded).length,
         top,
@@ -292,6 +341,21 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
     const l = evBy.get(e.code);
     if (l) l.push(e);
     else evBy.set(e.code, [e]);
+  }
+  if (opts.prelimScore) {
+    for (const p of input.prelims ?? []) {
+      const o = p.op;
+      if (!o) continue;
+      let pts = 0;
+      let label = "";
+      if (o.yoy !== null && o.yoy > 0 && o.cur < 0) [pts, label] = [-10, "잠정실적 적자전환"];
+      else if (o.yoy !== null && o.yoy < 0 && o.cur > 0) [pts, label] = [5, "잠정실적 흑자전환"];
+      else if (o.yoyPct !== null && o.yoyPct >= 30 && o.cur > 0) [pts, label] = [5, "잠정실적 영업이익 +30%↑"];
+      else if (o.yoyPct !== null && o.yoyPct <= -30) [pts, label] = [-5, "잠정실적 영업이익 -30%↓"];
+      if (!pts) continue;
+      const e: FilingEvent = { date: p.date, code: p.code, kind: "score", key: "prelim", label, pts, title: label };
+      (evBy.get(p.code) ?? evBy.set(p.code, []).get(p.code)!).push(e);
+    }
   }
   for (const l of evBy.values()) l.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
 

@@ -104,34 +104,95 @@ async function holderRows(key: string, corp: string) {
   return m;
 }
 
-const docCache = new Map<string, number | null>();
-// Share of revenue (%) in a single sales / supply contract filing, read from the filing itself.
-export async function contractRatio(key: string, rcept: string): Promise<number | null> {
-  if (docCache.has(rcept)) return docCache.get(rcept)!;
-  let v: number | null = null;
+// Plain text of a filing (document.xml is a zip of the filing's XML parts).
+const textCache = new Map<string, string | null>();
+export async function docText(key: string, rcept: string): Promise<string | null> {
+  if (textCache.has(rcept)) return textCache.get(rcept)!;
+  let t: string | null = null;
   try {
     await dartPace();
     const res = await fetch(`${DART}/document.xml?crtfc_key=${encodeURIComponent(key)}&rcept_no=${rcept}`, { signal: AbortSignal.timeout(20000) });
     const buf = new Uint8Array(await res.arrayBuffer());
     if (buf[0] === 0x50 && buf[1] === 0x4b) {
-      const text = Object.values(unzipSync(buf))
+      t = Object.values(unzipSync(buf))
         .map((f) => strFromU8(f))
         .join(" ")
         .replace(/<[^>]+>/g, " ")
         .replace(/&nbsp;|&#160;/g, " ")
+        .replace(/&amp;/g, "&")
         .replace(/\s+/g, " ");
-      const m = /매출액\s*대비\s*\(?\s*%\s*\)?\s*([0-9][0-9.,]*)/.exec(text);
-      if (m) {
-        const n = Number(m[1].replace(/,/g, ""));
-        if (Number.isFinite(n)) v = n;
-      }
     }
   } catch {
-    v = null;
+    t = null;
+  }
+  textCache.set(rcept, t);
+  if (textCache.size > 4000) textCache.delete(textCache.keys().next().value as string);
+  return t;
+}
+
+const docCache = new Map<string, number | null>();
+// Share of revenue (%) in a single sales / supply contract filing, read from the filing itself.
+export async function contractRatio(key: string, rcept: string): Promise<number | null> {
+  if (docCache.has(rcept)) return docCache.get(rcept)!;
+  let v: number | null = null;
+  const text = await docText(key, rcept);
+  if (text) {
+    const m = /매출액\s*대비\s*\(?\s*%\s*\)?\s*([0-9][0-9.,]*)/.exec(text);
+    if (m) {
+      const n = Number(m[1].replace(/,/g, ""));
+      if (Number.isFinite(n)) v = n;
+    }
   }
   docCache.set(rcept, v);
   return v;
 }
+
+// ---------- preliminary earnings (영업(잠정)실적(공정공시))
+export interface PrelimLine {
+  cur: number; // this quarter, won
+  yoy: number | null; // same quarter last year, won
+  yoyPct: number | null;
+}
+export interface Prelim {
+  code: string;
+  date: string; // filing date
+  quarter: number; // year*4 + q-1 of the reported quarter
+  unit: string;
+  rev?: PrelimLine;
+  op?: PrelimLine;
+  ni?: PrelimLine;
+  title: string;
+}
+const UNIT: Record<string, number> = { 조원: 1e12, 십억원: 1e9, 억원: 1e8, 백만원: 1e6, 천원: 1e3, 원: 1 };
+const TOK = "(△?-?[0-9][0-9,]*(?:\\.[0-9]+)?|-(?![0-9]))";
+const tokNum = (t: string): number | null => {
+  if (t === "-" || t === "") return null;
+  const neg = t.startsWith("△") || t.startsWith("-");
+  const n = Number(t.replace(/[△,-]/g, ""));
+  return Number.isFinite(n) ? (neg ? -n : n) : null;
+};
+// Reads the "당해실적" row of 매출액 / 영업이익 / 당기순이익: this quarter, previous quarter, change %, same quarter last year, change %.
+export function parsePrelim(text: string): { unit: string; rev?: PrelimLine; op?: PrelimLine; ni?: PrelimLine } | null {
+  const um = /단위\s*[:：]?\s*(조원|십억원|억원|백만원|천원|원)/.exec(text);
+  if (!um) return null;
+  const mult = UNIT[um[1]];
+  const row = (label: string): PrelimLine | undefined => {
+    const re = new RegExp(`${label}\\s*(?:\\([^)]*\\)\\s*)?당해실적\\s*${TOK}\\s+${TOK}\\s+${TOK}\\s+${TOK}\\s+${TOK}`);
+    const m = re.exec(text.slice(um.index));
+    if (!m) return undefined;
+    const cur = tokNum(m[1]);
+    if (cur === null) return undefined;
+    const yoy = tokNum(m[4]);
+    return { cur: cur * mult, yoy: yoy === null ? null : yoy * mult, yoyPct: tokNum(m[5]) };
+  };
+  const out = { unit: um[1], rev: row("매출액"), op: row("영업이익"), ni: row("당기순이익") };
+  return out.rev || out.op || out.ni ? out : null;
+}
+const quarterOfFiling = (d: string) => {
+  const y = +d.slice(0, 4);
+  const m = +d.slice(4, 6);
+  return m <= 3 ? (y - 1) * 4 + 3 : y * 4 + Math.floor((m - 4) / 3);
+};
 
 export interface RawFiling {
   rcept_no: string;
@@ -156,6 +217,9 @@ export interface EventStats {
   contractUnknown: number;
   contractSkipped: number;
   byKey: Record<string, number>;
+  prelimRead?: number;
+  prelimParsed?: number;
+  prelimSkipped?: number;
 }
 
 // Fills pts for holder / contract filings. Contracts stop being read after the deadline.
@@ -232,15 +296,17 @@ async function listPages(key: string, params: Record<string, string>, parallel =
 }
 
 // Backtest: every filing of each universe company over the whole period (one search per company).
+
 export async function corpEvents(
   key: string,
   corps: { code: string; corp: string }[],
   from: string,
   to: string,
-  budgetMs = 100000
-): Promise<{ events: FilingEvent[]; stats: EventStats }> {
+  budgetMs = 100000,
+  withPrelim = false
+): Promise<{ events: FilingEvent[]; stats: EventStats; prelims: Prelim[] }> {
   const t0 = Date.now();
-  const st: EventStats = { listed: 0, kept: 0, holderChecked: 0, contractChecked: 0, contractUnknown: 0, contractSkipped: 0, byKey: {} };
+  const st: EventStats = { listed: 0, kept: 0, holderChecked: 0, contractChecked: 0, contractUnknown: 0, contractSkipped: 0, byKey: {}, prelimRead: 0, prelimParsed: 0, prelimSkipped: 0 };
   const lists = await mapLimit(corps, 8, async (c) => {
     try {
       return await listPages(key, { corp_code: c.corp, bgn_de: from, end_de: to }, 2);
@@ -251,11 +317,41 @@ export async function corpEvents(
   });
   const codeOf = new Map(corps.map((c) => [c.corp, c.code]));
   const rows: Classified[] = [];
+  const prelimRows: RawFiling[] = [];
   for (const r of lists.flat()) {
     st.listed++;
     const rule = classify(String(r.report_nm ?? ""), r.flr_nm, r.corp_name);
-    if (rule.kind === "ref") continue;
+    if (rule.kind === "ref") {
+      if (withPrelim && rule.key === "prelim" && !/^\[/.test(String(r.report_nm ?? "").trim())) prelimRows.push(r);
+      continue;
+    }
     rows.push({ ...r, rule });
+  }
+  // Preliminary earnings first (one per company and quarter, the consolidated filing when there are both).
+  const prelims: Prelim[] = [];
+  if (withPrelim) {
+    const pick = new Map<string, RawFiling>();
+    for (const r of prelimRows) {
+      const k = `${r.corp_code}|${quarterOfFiling(r.rcept_dt)}`;
+      const cur = pick.get(k);
+      const isCons = /연결/.test(r.report_nm);
+      if (!cur || (isCons && !/연결/.test(cur.report_nm)) || (isCons === /연결/.test(cur.report_nm) && r.rcept_dt < cur.rcept_dt)) pick.set(k, r);
+    }
+    const deadline = t0 + budgetMs;
+    await mapLimit([...pick.values()], 8, async (r) => {
+      const code = codeOf.get(r.corp_code);
+      if (!code) return;
+      if (Date.now() > deadline) {
+        st.prelimSkipped = (st.prelimSkipped ?? 0) + 1;
+        return;
+      }
+      const t = await docText(key, r.rcept_no);
+      st.prelimRead = (st.prelimRead ?? 0) + 1;
+      const p = t ? parsePrelim(t) : null;
+      if (!p) return;
+      st.prelimParsed = (st.prelimParsed ?? 0) + 1;
+      prelims.push({ code, date: r.rcept_dt, quarter: quarterOfFiling(r.rcept_dt), title: r.report_nm.replace(/\s+/g, " ").trim(), ...p });
+    });
   }
   await resolveDetails(key, rows, t0 + budgetMs, st);
   const events: FilingEvent[] = [];
@@ -268,7 +364,7 @@ export async function corpEvents(
     st.byKey[e.label] = (st.byKey[e.label] ?? 0) + 1;
   }
   st.kept = events.length;
-  return { events, stats: st };
+  return { events, stats: st, prelims };
 }
 
 // Live: every KOSPI and KOSDAQ filing in a short date range (market-wide, a few calls per day).
