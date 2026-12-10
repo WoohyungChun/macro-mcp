@@ -275,6 +275,8 @@ export async function marketEvents(
     st.listed++;
     const code = String(r.stock_code ?? "").trim();
     if (codes && !codes.has(code)) continue;
+    // Same as the fund universe: common stocks only, no SPACs, REITs or infrastructure funds.
+    if (!codes && (!/^[0-9A-Z]{5}0$/.test(code) || /스팩|리츠|인프라/.test(String(r.corp_name ?? "")))) continue;
     rows.push({ ...r, stock_code: code, rule: classify(String(r.report_nm ?? "")) });
   }
   await resolveDetails(key, rows, Date.now() + 120000, st);

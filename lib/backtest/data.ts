@@ -28,7 +28,12 @@ const n = (v: unknown) => {
   return Number.isFinite(x) ? x : NaN;
 };
 
-async function krxDay(key: string, market: Market, date: string): Promise<DaySnap> {
+const EMPTY: DaySnap = { code: [], name: [], close: new Float64Array(0), base: new Float64Array(0), cap: new Float64Array(0) };
+const isWeekend = (d: string) => {
+  const w = new Date(Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8))).getUTCDay();
+  return w === 0 || w === 6;
+};
+async function krxDay(key: string, market: Market, date: string, emptyRetries = 1): Promise<DaySnap> {
   const ck = `${market}:${date}`;
   const hit = snapCache.get(ck);
   if (hit) return hit;
@@ -47,6 +52,16 @@ async function krxDay(key: string, market: Market, date: string): Promise<DaySna
       }
       const json = JSON.parse(await res.text()) as Record<string, unknown>;
       const rows = (Array.isArray(json.OutBlock_1) ? json.OutBlock_1 : []) as Record<string, string>[];
+      // KRX sometimes answers a trading day with an empty list under load. Weekends are empty for real;
+      // other empty days are retried, and an empty answer is never cached.
+      if (!rows.length) {
+        if (attempt < emptyRetries && !isWeekend(date)) {
+          lastErr = "KRX 빈 응답";
+          await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+          continue;
+        }
+        return EMPTY;
+      }
       const snap: DaySnap = {
         code: new Array(rows.length),
         name: new Array(rows.length),
@@ -334,7 +349,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
   let prev: string[] | null = null;
   for (const ud of o.universeDates) {
     const pick = async (m: Market, topN: number) => {
-      const s = await krxDay(keys.krx, m, ud);
+      const s = await krxDay(keys.krx, m, ud, 3);
       if (!s.code.length) throw new Error(`${ud}은 ${m} 거래일이 아닙니다. 유니버스 기준일을 거래일로 지정하세요.`);
       const idx = s.code
         .map((c, i) => i)
@@ -376,6 +391,11 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
     const days = weekdays(lookStart, o.end);
     const jobs = days.flatMap((d) => (["KOSPI", "KOSDAQ"] as Market[]).map((m) => ({ d, m })));
     const snaps = await mapLimit(jobs, o.krxParallel ?? 24, (j) => krxDay(keys.krx, j.m, j.d));
+    // A day with one market filled and the other empty is a KRX hiccup, not a holiday: ask again.
+    const filled = new Set(jobs.filter((_, i) => snaps[i].code.length).map((j) => j.d));
+    const redo = jobs.map((j, i) => i).filter((i) => !snaps[i].code.length && filled.has(jobs[i].d));
+    const again = await mapLimit(redo, 4, (i) => krxDay(keys.krx, jobs[i].m, jobs[i].d, 4));
+    redo.forEach((i, k) => (snaps[i] = again[k]));
     const byDay = new Map<string, DaySnap[]>();
     jobs.forEach((j, i) => {
       if (!snaps[i].code.length) return;
@@ -477,6 +497,13 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
   const { dates, px, corporateActions } = P;
   const { fin, sec, events, eventStats } = Dd;
   const { macro, kospi, hikes } = Mm;
+  // Every day the KOSPI index traded must have KRX prices; otherwise the run would silently skip days.
+  const have = new Set(dates);
+  const missingDays = Object.keys(kospi).filter((d) => d >= dates[0] && d <= o.end && !have.has(d));
+  if (missingDays.length)
+    throw new Error(
+      `KRX가 거래일 ${missingDays.length}일의 시세를 비워 보냈습니다(${missingDays.slice(0, 8).join(", ")}${missingDays.length > 8 ? " …" : ""}). KRX 쪽 일시 장애로 보입니다. 잠시 뒤 다시 실행하세요.`
+    );
   for (const c of allCodes) stocks[c].sector = sec[c] ?? "?";
   timings.total = Math.round((Date.now() - t0) / 100) / 10;
 

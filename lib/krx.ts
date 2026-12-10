@@ -83,6 +83,15 @@ export async function krxDaily(key: string, market: KrxMarket, date: string): Pr
           throw new Error(`KRX 응답을 해석할 수 없습니다 (HTTP ${res.status})`);
         }
         const rows = pickRows(json);
+        // An empty answer for a weekday may be a KRX hiccup: retry once, and never cache it.
+        if (!rows.length) {
+          const w = new Date(Date.UTC(+date.slice(0, 4), +date.slice(4, 6) - 1, +date.slice(6, 8))).getUTCDay();
+          if (w !== 0 && w !== 6 && attempt === 0) {
+            await new Promise((r) => setTimeout(r, 1500));
+            continue;
+          }
+          return rows;
+        }
         cache.set(ck, { at: Date.now(), rows });
         if (cache.size > 400) cache.delete(cache.keys().next().value as string);
         return rows;
