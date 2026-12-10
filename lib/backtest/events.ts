@@ -30,7 +30,8 @@ export function classify(rawTitle: string, filer?: string, corp?: string): Rule 
   if (/종속회사의주요경영사항|자회사의주요경영사항/.test(t)) return ref("subsidiary", "자회사 공시");
   // About someone else (a customer, subsidiary, affiliate) or about an overseas listing / a move between markets.
   if (/거래처|매출처|채무자|종속회사|자회사|관계회사|계열회사/.test(t)) return ref("other_party", "거래처·계열사 관련");
-  if (/해외증권시장|해외상장|이전상장/.test(t)) return ref("listing_move", "해외상장·이전상장");
+  if (/피보증|보증법인|담보법인/.test(t)) return ref("other_party", "거래처·계열사 관련");
+  if (/해외증권시장|해외상장|이전상장|상장폐지승인을위한/.test(t)) return ref("listing_move", "해외상장·이전상장·자진상폐 안건");
 
   // releases
   if (/매매거래정지해제/.test(t)) return { kind: "release", key: "halt", label: "거래정지 해제" };
