@@ -33,3 +33,7 @@ https://<your-project>.vercel.app/api/mcp?ecos_key=ECOS_KEY&fred_key=FRED_KEY&kr
 
 구조는 procpalee/OpenDART-MCP-Server(MIT)의 Next.js + mcp-handler 방식을 따랐습니다.
 데이터 출처: 한국은행 경제통계시스템(ECOS), FRED® (Federal Reserve Bank of St. Louis), 한국거래소 KRX Open API.
+
+
+## 백테스트 시세 출처
+`fund_backtest`는 기본으로 GitHub의 공개 데이터셋 [FinanceData/marcap](https://github.com/FinanceData/marcap)(연도별 전 종목 일별 시세·시가총액)을 내려받아 쓰고, marcap에 아직 없는 최근 날짜만 KRX API로 받습니다. `price_source`로 `marcap` 또는 `krx`만 쓰도록 바꿀 수 있습니다.
