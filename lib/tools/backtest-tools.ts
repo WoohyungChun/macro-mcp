@@ -43,6 +43,7 @@ export function registerBacktestTools(server: McpServer) {
         kosdaq_n: z.number().int().min(0).max(300).default(150),
         variants: z.boolean().default(true).describe("Also rerun without stop rules / without the correlation filter"),
         krx_parallel: z.number().int().min(4).max(40).default(24).describe("Concurrent KRX requests (lower it if KRX starts refusing)"),
+        price_source: z.enum(["auto", "marcap", "krx"]).default("auto").describe("Daily prices: auto = marcap yearly files from GitHub (FinanceData/marcap), KRX only for days marcap does not have yet; marcap = marcap only; krx = KRX API only"),
         rebalance: z.enum(["week", "month", "quarter"]).default("month").describe("Rebalance frequency of the base run (the live fund uses month)"),
         trading: z.boolean().default(false).describe("Also compare daily signal trading: technical only / + disclosures / + macro / + quality top 60 (stop -15%, 10 slots, equal weight)"),
         matrix: z.boolean().default(false).describe("Also run a grid: per-name stop -5/-10/-15/-20%/none × rebalance weekly/monthly/quarterly (NAV -10% rule kept), plus a no-stop-no-NAV-rule row"),
@@ -51,10 +52,10 @@ export function registerBacktestTools(server: McpServer) {
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading }) => {
+    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source }) => {
       try {
         const keys = { krx: resolveKrxKey(), dart: resolveDartKey(), ecos: resolveEcosKey(), fred: resolveFredKey() };
-        const { input, report } = await buildInput(keys, { start, end, universeDates: universe_dates, kospiN: kospi_n, kosdaqN: kosdaq_n, krxParallel: krx_parallel, eventBudgetMs: event_budget_sec * 1000 });
+        const { input, report } = await buildInput(keys, { start, end, universeDates: universe_dates, kospiN: kospi_n, kosdaqN: kosdaq_n, krxParallel: krx_parallel, eventBudgetMs: event_budget_sec * 1000, priceSource: price_source });
         const t = Date.now();
         const base = runBacktest(input, { rebalance });
         const runs: [string, EngineResult][] = [["규칙 그대로", base]];

@@ -10,18 +10,11 @@ import type { EngineInput, Financials, MacroWeek, StockInfo } from "./engine";
 import { corpCodes, dartCalls, dartJson, resetDartCalls } from "./dart";
 import { corpEvents, type EventStats } from "./events";
 
-type Market = "KOSPI" | "KOSDAQ";
+import { marcapDay, marcapYear, type DaySnap, type Market } from "./marcap";
 const KRX_HOSTS = ["https://data-dbg.krx.co.kr/svc/apis", "http://data-dbg.krx.co.kr/svc/apis"];
 const KRX_PATH: Record<Market, string> = { KOSPI: "/sto/stk_bydd_trd", KOSDAQ: "/sto/ksq_bydd_trd" };
 
 // ---------- KRX (compact per-day snapshots, cached per instance)
-interface DaySnap {
-  code: string[];
-  name: string[];
-  close: Float64Array;
-  base: Float64Array; // reference price the day's change is measured from
-  cap: Float64Array;
-}
 const snapCache = new Map<string, DaySnap>();
 const n = (v: unknown) => {
   const x = Number(String(v ?? "").replace(/,/g, ""));
@@ -88,6 +81,26 @@ async function krxDay(key: string, market: Market, date: string, emptyRetries = 
     }
   }
   throw new Error(`${lastErr} (${market} ${date})`);
+}
+
+// ---------- price source: marcap first (one file per year), KRX for days marcap does not have yet
+export type PriceSource = "auto" | "marcap" | "krx";
+const srcCount = { marcap: 0, krx: 0, holiday: 0 };
+async function daySnap(key: string, market: Market, date: string, src: PriceSource, emptyRetries = 1): Promise<DaySnap> {
+  if (src !== "krx") {
+    const m = await marcapDay(market, date);
+    if (m === "holiday") {
+      srcCount.holiday++;
+      return EMPTY;
+    }
+    if (m !== "missing") {
+      srcCount.marcap++;
+      return m;
+    }
+    if (src === "marcap") return EMPTY;
+  }
+  srcCount.krx++;
+  return krxDay(key, market, date, emptyRetries);
 }
 
 function weekdays(from: string, to: string): string[] {
@@ -324,6 +337,7 @@ export interface BuildOptions {
   kosdaqN: number;
   krxParallel?: number;
   eventBudgetMs?: number;
+  priceSource?: PriceSource;
 }
 export interface BuildReport {
   timings: Record<string, number>;
@@ -339,6 +353,13 @@ export interface BuildReport {
 export async function buildInput(keys: { krx: string; dart: string; ecos: string; fred: string }, o: BuildOptions) {
   const t0 = Date.now();
   resetDartCalls();
+  const src: PriceSource = o.priceSource ?? "auto";
+  srcCount.marcap = srcCount.krx = srcCount.holiday = 0;
+  if (src !== "krx") {
+    // Start the yearly downloads now so they overlap with the other stages.
+    const y0 = +shiftDays(o.start, -100).slice(0, 4);
+    for (let y = y0; y <= +o.end.slice(0, 4); y++) void marcapYear(y);
+  }
   const timings: Record<string, number> = {};
   const lap = (k: string, since: number) => (timings[k] = Math.round((Date.now() - since) / 100) / 10);
 
@@ -350,7 +371,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
   let prev: string[] | null = null;
   for (const ud of o.universeDates) {
     const pick = async (m: Market, topN: number) => {
-      const s = await krxDay(keys.krx, m, ud, 3);
+      const s = await daySnap(keys.krx, m, ud, src, 3);
       if (!s.code.length) throw new Error(`${ud}은 ${m} 거래일이 아닙니다. 유니버스 기준일을 거래일로 지정하세요.`);
       const idx = s.code
         .map((c, i) => i)
@@ -391,7 +412,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
     const t1 = Date.now();
     const days = weekdays(lookStart, o.end);
     const jobs = days.flatMap((d) => (["KOSPI", "KOSDAQ"] as Market[]).map((m) => ({ d, m })));
-    const snaps = await mapLimit(jobs, o.krxParallel ?? 24, (j) => krxDay(keys.krx, j.m, j.d));
+    const snaps = await mapLimit(jobs, o.krxParallel ?? 24, (j) => daySnap(keys.krx, j.m, j.d, src));
     // A day with one market filled and the other empty is a KRX hiccup, not a holiday: ask again.
     const filled = new Set(jobs.filter((_, i) => snaps[i].code.length).map((j) => j.d));
     const redo = jobs.map((j, i) => i).filter((i) => !snaps[i].code.length && filled.has(jobs[i].d));
@@ -508,6 +529,9 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
   for (const c of allCodes) stocks[c].sector = sec[c] ?? "?";
   timings.total = Math.round((Date.now() - t0) / 100) / 10;
   timings.dart_calls = dartCalls;
+  timings.marcap_days = srcCount.marcap;
+  timings.krx_days = srcCount.krx;
+  timings.holidays = srcCount.holiday;
 
   const input: EngineInput = {
     dates,
