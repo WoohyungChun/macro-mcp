@@ -1,0 +1,281 @@
+// Disclosure events: one classifier shared by the backtest and the live dart_events tool.
+//   block   – the stock is left out (and a holding is sold) while the event is active
+//   release – ends an active block with the same key (trading halt lifted, etc.)
+//   score   – adds or subtracts points for 90 days
+//   ref     – recorded for reference only
+import { strFromU8, unzipSync } from "fflate";
+import { mapLimit } from "@/lib/krx";
+import { DART, dartJson } from "./dart";
+import type { FilingEvent } from "./engine";
+
+export interface Rule {
+  kind: "block" | "release" | "score" | "ref";
+  key: string;
+  label: string;
+  pts?: number;
+  days?: number;
+  extra?: boolean; // 5% holdings and supply contracts: can be switched off in a backtest variant
+  detail?: "holder" | "contract";
+}
+
+const PREFIX = /^\[[^\]]*\]/;
+
+export function classify(rawTitle: string): Rule {
+  const full = rawTitle.replace(/\s+/g, "");
+  const prefix = PREFIX.exec(full)?.[0] ?? "";
+  const corr = /정정|첨부추가/.test(prefix);
+  const t = full.replace(PREFIX, "");
+  const ref = (key: string, label: string): Rule => ({ kind: "ref", key, label });
+
+  if (/종속회사의주요경영사항|자회사의주요경영사항/.test(t)) return ref("subsidiary", "자회사 공시");
+
+  // releases
+  if (/매매거래정지해제/.test(t)) return { kind: "release", key: "halt", label: "거래정지 해제" };
+  if (/관리종목(지정)?해제/.test(t)) return { kind: "release", key: "admin", label: "관리종목 해제" };
+
+  // blocks
+  if (/주식교환|주식이전|포괄적교환/.test(t)) return { kind: "block", key: "deal", label: "주식교환·이전", days: 180 };
+  if (/공개매수신고서/.test(t) && !corr) return { kind: "block", key: "deal", label: "공개매수", days: 180 };
+  if (/상장폐지|상장적격성|실질심사|개선기간/.test(t) && !/취소|사유해소|미해당|해당되지/.test(t))
+    return { kind: "block", key: "delist", label: "상장폐지·실질심사", days: 365 };
+  if (/관리종목지정/.test(t) && !/우려|해제/.test(t)) return { kind: "block", key: "admin", label: "관리종목 지정", days: 365 };
+  if (/감사의견(거절|부적정|한정)|의견거절|부적정의견|한정의견|감사범위제한/.test(t))
+    return { kind: "block", key: "audit", label: "감사의견 비적정", days: 365 };
+  if (/횡령|배임/.test(t) && !/해소|종결|무혐의/.test(t)) return { kind: "block", key: "fraud", label: "횡령·배임", days: 365 };
+  if (/부도발생|회생절차|파산신청|영업정지|해산사유|관리절차개시/.test(t))
+    return { kind: "block", key: "insolvency", label: "부도·회생·영업정지", days: 365 };
+  if (/매매거래정지/.test(t) && !/해제/.test(t)) return { kind: "block", key: "halt", label: "매매거래정지", days: 60 };
+
+  // scores
+  if (/불성실공시법인지정/.test(t) && !/예고|취소/.test(t)) return { kind: "score", key: "unfaithful", label: "불성실공시법인", pts: -10 };
+  if (/유상증자결정|전환사채권발행결정|신주인수권부사채권발행결정|교환사채권발행결정|감자결정/.test(t))
+    return { kind: "score", key: "capital", label: "증자·사채·감자", pts: -15 };
+  if (/최대주주변경/.test(t)) return { kind: "score", key: "control", label: "최대주주 변경", pts: -10 };
+  if (/소송등의제기/.test(t)) return { kind: "score", key: "lawsuit", label: "소송 제기", pts: -5 };
+  if (/자기주식취득결정|주식소각결정/.test(t) && !/신탁|처분/.test(t))
+    return corr ? ref("buyback_corr", "자사주 정정") : { kind: "score", key: "buyback", label: "자사주 취득·소각", pts: 5 };
+  if (/자기주식처분결정/.test(t)) return corr ? ref("dispose_corr", "자사주 처분 정정") : { kind: "score", key: "dispose", label: "자사주 처분", pts: -5 };
+  if (/회사분할결정|회사분할합병결정|회사합병결정/.test(t)) return { kind: "score", key: "restructure", label: "합병·분할", pts: -5 };
+  if (/공급계약해지/.test(t)) return { kind: "score", key: "cancel", label: "공급계약 해지", pts: -10, extra: true };
+  if (/공급계약체결/.test(t))
+    return corr ? ref("contract_corr", "공급계약 정정") : { kind: "score", key: "contract", label: "공급계약", extra: true, detail: "contract" };
+  if (/주식등의대량보유상황보고서/.test(t))
+    return /약식/.test(t) ? ref("holder_passive", "5% 보유(약식)") : { kind: "score", key: "holder", label: "5% 대량보유(일반)", extra: true, detail: "holder" };
+
+  // reference
+  if (/잠정\)?실적/.test(t)) return ref("prelim", "잠정실적");
+  if (/임원ㆍ주요주주|임원·주요주주/.test(t)) return ref("insider", "임원·주요주주 매매");
+  if (/투자주의|투자경고|투자위험/.test(t)) return ref("caution", "투자주의·경고");
+  return ref("other", "기타");
+}
+
+// ---------- details
+const holderCache = new Map<string, Map<string, { tp: string; who: string; irds: number; rate: number }>>();
+async function holderRows(key: string, corp: string) {
+  const hit = holderCache.get(corp);
+  if (hit) return hit;
+  const o = await dartJson("majorstock.json", { corp_code: corp }, key);
+  const m = new Map<string, { tp: string; who: string; irds: number; rate: number }>();
+  for (const r of (o.list ?? []) as Record<string, string>[]) {
+    m.set(String(r.rcept_no), {
+      tp: String(r.report_tp ?? ""),
+      who: String(r.repror ?? ""),
+      irds: Number(String(r.stkrt_irds ?? "").replace(/,/g, "")),
+      rate: Number(String(r.stkrt ?? "").replace(/,/g, "")),
+    });
+  }
+  holderCache.set(corp, m);
+  return m;
+}
+
+const docCache = new Map<string, number | null>();
+// Share of revenue (%) in a single sales / supply contract filing, read from the filing itself.
+export async function contractRatio(key: string, rcept: string): Promise<number | null> {
+  if (docCache.has(rcept)) return docCache.get(rcept)!;
+  let v: number | null = null;
+  try {
+    const res = await fetch(`${DART}/document.xml?crtfc_key=${encodeURIComponent(key)}&rcept_no=${rcept}`, { signal: AbortSignal.timeout(20000) });
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf[0] === 0x50 && buf[1] === 0x4b) {
+      const text = Object.values(unzipSync(buf))
+        .map((f) => strFromU8(f))
+        .join(" ")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/&nbsp;|&#160;/g, " ")
+        .replace(/\s+/g, " ");
+      const m = /매출액\s*대비\s*\(?\s*%\s*\)?\s*([0-9][0-9.,]*)/.exec(text);
+      if (m) {
+        const n = Number(m[1].replace(/,/g, ""));
+        if (Number.isFinite(n)) v = n;
+      }
+    }
+  } catch {
+    v = null;
+  }
+  docCache.set(rcept, v);
+  return v;
+}
+
+export interface RawFiling {
+  rcept_no: string;
+  rcept_dt: string;
+  corp_code: string;
+  corp_name: string;
+  stock_code: string;
+  report_nm: string;
+}
+export interface Classified extends RawFiling {
+  rule: Rule;
+  pts?: number;
+  note?: string;
+}
+
+export interface EventStats {
+  listed: number;
+  kept: number;
+  holderChecked: number;
+  contractChecked: number;
+  contractUnknown: number;
+  contractSkipped: number;
+  byKey: Record<string, number>;
+}
+
+// Fills pts for holder / contract filings. Contracts stop being read after the deadline.
+async function resolveDetails(key: string, rows: Classified[], deadline: number, st: EventStats) {
+  const holders = rows.filter((r) => r.rule.detail === "holder");
+  const corps = [...new Set(holders.map((r) => r.corp_code))];
+  await mapLimit(corps, 8, async (corp) => {
+    try {
+      await holderRows(key, corp);
+    } catch {
+      /* left unresolved */
+    }
+  });
+  for (const r of holders) {
+    const h = holderCache.get(r.corp_code)?.get(r.rcept_no);
+    st.holderChecked++;
+    if (!h || h.tp === "약식" || !Number.isFinite(h.irds)) {
+      r.rule = { kind: "ref", key: "holder_ref", label: "5% 보유(변동 미미)" };
+      continue;
+    }
+    r.note = `${h.who} ${h.rate}% (${h.irds >= 0 ? "+" : ""}${h.irds}%p)`;
+    if (h.irds >= 1) r.pts = 5;
+    else if (h.irds <= -1) r.pts = -5;
+    else r.rule = { ...r.rule, kind: "ref" };
+  }
+  const contracts = rows.filter((r) => r.rule.detail === "contract");
+  await mapLimit(contracts, 8, async (r) => {
+    if (Date.now() > deadline) {
+      st.contractSkipped++;
+      r.rule = { ...r.rule, kind: "ref" };
+      r.note = "비율 미확인(시간 제한)";
+      return;
+    }
+    const v = await contractRatio(key, r.rcept_no);
+    st.contractChecked++;
+    if (v === null) {
+      st.contractUnknown++;
+      r.rule = { ...r.rule, kind: "ref" };
+      r.note = "비율 미확인";
+      return;
+    }
+    r.note = `매출액 대비 ${v}%`;
+    if (v >= 30) r.pts = 10;
+    else if (v >= 10) r.pts = 5;
+    else r.rule = { ...r.rule, kind: "ref" };
+  });
+}
+
+function toEvent(r: Classified, code: string): FilingEvent | null {
+  const k = r.rule.kind;
+  if (k === "ref") return null;
+  return {
+    date: r.rcept_dt,
+    code,
+    kind: k,
+    key: r.rule.key,
+    label: r.rule.label,
+    pts: r.pts ?? r.rule.pts,
+    days: r.rule.days,
+    extra: r.rule.extra,
+    title: r.report_nm.replace(/\s+/g, " ").trim(),
+  };
+}
+
+async function listPages(key: string, params: Record<string, string>, parallel = 4): Promise<RawFiling[]> {
+  const first = await dartJson("list.json", { ...params, page_count: "100", page_no: "1" }, key);
+  const pages = Number(first.total_page ?? 1) || 1;
+  const rest = Array.from({ length: Math.max(0, pages - 1) }, (_, i) => i + 2);
+  const more = await mapLimit(rest, parallel, async (p) => {
+    const o = await dartJson("list.json", { ...params, page_count: "100", page_no: String(p) }, key);
+    return (o.list ?? []) as RawFiling[];
+  });
+  return [((first.list ?? []) as RawFiling[]), ...more].flat();
+}
+
+// Backtest: every filing of each universe company over the whole period (one search per company).
+export async function corpEvents(
+  key: string,
+  corps: { code: string; corp: string }[],
+  from: string,
+  to: string,
+  budgetMs = 100000
+): Promise<{ events: FilingEvent[]; stats: EventStats }> {
+  const t0 = Date.now();
+  const st: EventStats = { listed: 0, kept: 0, holderChecked: 0, contractChecked: 0, contractUnknown: 0, contractSkipped: 0, byKey: {} };
+  const lists = await mapLimit(corps, 8, async (c) => {
+    try {
+      return await listPages(key, { corp_code: c.corp, bgn_de: from, end_de: to }, 2);
+    } catch (e) {
+      if (e instanceof Error && e.message.startsWith("DART 인증")) throw e;
+      return [] as RawFiling[];
+    }
+  });
+  const codeOf = new Map(corps.map((c) => [c.corp, c.code]));
+  const rows: Classified[] = [];
+  for (const r of lists.flat()) {
+    st.listed++;
+    const rule = classify(String(r.report_nm ?? ""));
+    if (rule.kind === "ref") continue;
+    rows.push({ ...r, rule });
+  }
+  await resolveDetails(key, rows, t0 + budgetMs, st);
+  const events: FilingEvent[] = [];
+  for (const r of rows) {
+    const code = codeOf.get(r.corp_code);
+    if (!code) continue;
+    const e = toEvent(r, code);
+    if (!e) continue;
+    events.push(e);
+    st.byKey[e.label] = (st.byKey[e.label] ?? 0) + 1;
+  }
+  st.kept = events.length;
+  return { events, stats: st };
+}
+
+// Live: every KOSPI and KOSDAQ filing in a short date range (market-wide, a few calls per day).
+export async function marketEvents(
+  key: string,
+  from: string,
+  to: string,
+  codes: Set<string> | null,
+  withRef: boolean
+): Promise<{ rows: Classified[]; stats: EventStats }> {
+  const st: EventStats = { listed: 0, kept: 0, holderChecked: 0, contractChecked: 0, contractUnknown: 0, contractSkipped: 0, byKey: {} };
+  const [y, k] = await Promise.all([
+    listPages(key, { bgn_de: from, end_de: to, corp_cls: "Y" }),
+    listPages(key, { bgn_de: from, end_de: to, corp_cls: "K" }),
+  ]);
+  const rows: Classified[] = [];
+  for (const r of [...y, ...k]) {
+    st.listed++;
+    const code = String(r.stock_code ?? "").trim();
+    if (codes && !codes.has(code)) continue;
+    rows.push({ ...r, stock_code: code, rule: classify(String(r.report_nm ?? "")) });
+  }
+  await resolveDetails(key, rows, Date.now() + 120000, st);
+  const out = withRef ? rows : rows.filter((r) => r.rule.kind !== "ref");
+  for (const r of out) st.byKey[r.rule.label] = (st.byKey[r.rule.label] ?? 0) + 1;
+  st.kept = out.length;
+  return { rows: out, stats: st };
+}

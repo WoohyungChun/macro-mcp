@@ -1,0 +1,53 @@
+// DART helpers shared by the backtest and the disclosure-event tool.
+import { strFromU8, unzipSync } from "fflate";
+
+export const DART = "https://opendart.fss.or.kr/api";
+
+export async function dartJson(path: string, params: Record<string, string>, key: string): Promise<Record<string, unknown>> {
+  const u = new URL(`${DART}/${path}`);
+  u.searchParams.set("crtfc_key", key);
+  for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
+  let lastErr = "";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await fetch(u.toString(), { signal: AbortSignal.timeout(25000) });
+      const obj = JSON.parse(await res.text()) as Record<string, unknown>;
+      const st = String(obj.status ?? "");
+      if (st === "000" || st === "013") return obj; // 013 = no data
+      if (st === "010" || st === "011" || st === "012" || st === "901") throw new Error(`DART 인증 오류(${st}): dart_key를 확인하세요.`);
+      if (st === "020") {
+        lastErr = "DART 요청 한도 초과(020)";
+        await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+        continue;
+      }
+      return obj;
+    } catch (e) {
+      if (e instanceof Error && e.message.startsWith("DART")) throw e;
+      lastErr = "DART 네트워크 오류 또는 시간 초과";
+      await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+    }
+  }
+  throw new Error(lastErr);
+}
+
+let corpCache: { at: number; map: Map<string, string> } | null = null;
+export async function corpCodes(key: string): Promise<Map<string, string>> {
+  if (corpCache && Date.now() - corpCache.at < 24 * 3600e3) return corpCache.map;
+  const res = await fetch(`${DART}/corpCode.xml?crtfc_key=${encodeURIComponent(key)}`, { signal: AbortSignal.timeout(40000) });
+  const buf = new Uint8Array(await res.arrayBuffer());
+  if (buf[0] !== 0x50 || buf[1] !== 0x4b) throw new Error("DART 고유번호 파일을 받지 못했습니다. dart_key를 확인하세요.");
+  const files = unzipSync(buf);
+  const xml = strFromU8(Object.values(files)[0]);
+  const map = new Map<string, string>();
+  const re = /<list>([\s\S]*?)<\/list>/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(xml))) {
+    const body = m[1];
+    const cc = /<corp_code>\s*([^<\s]+)\s*<\/corp_code>/.exec(body)?.[1];
+    const sc = /<stock_code>\s*([^<\s]*)\s*<\/stock_code>/.exec(body)?.[1];
+    if (cc && sc) map.set(sc, cc);
+  }
+  corpCache = { at: Date.now(), map };
+  return map;
+}
+

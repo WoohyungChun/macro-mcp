@@ -22,9 +22,14 @@ export interface Financials {
 }
 
 export interface FilingEvent {
-  date: string; // YYYYMMDD
+  date: string; // YYYYMMDD (filing date; acted on from the next trading day)
   code: string;
-  type: "capital" | "lawsuit" | "buyback" | "control";
+  kind: "score" | "block" | "release";
+  key: string; // e.g. capital, control, buyback, holder, contract / deal, halt, delist, audit ...
+  label: string;
+  pts?: number; // score events
+  days?: number; // block events: how long the block lasts unless released
+  extra?: boolean; // 5% holdings / supply contracts (switchable in a variant)
   title: string;
 }
 
@@ -53,6 +58,7 @@ export interface EngineInput {
 export interface EngineOptions {
   noStop?: boolean;
   noCorr?: boolean;
+  noExtra?: boolean; // ignore 5% holding and supply-contract events
   capital?: number;
 }
 
@@ -87,6 +93,7 @@ export interface Decision {
   picks: Pick[];
   nearMiss: { name: string; total: number }[];
   corrSkipped: [string, string][];
+  blocked: [string, string][]; // [name, reason] left out before ranking (deal pending, price pinned)
   actions: string[];
   eligible: number;
 }
@@ -109,6 +116,7 @@ export interface EngineResult {
 
 const BUY = 0.001;
 const SELL = 0.002;
+const MIN_VOL = 0.05; // annualized 20-day volatility below this = price pinned
 
 function toDate(s: string): Date {
   return new Date(Date.UTC(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8)));
@@ -273,23 +281,50 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
     return out;
   };
 
+  const evBy = new Map<string, FilingEvent[]>();
+  for (const e of input.events) {
+    if (opts.noExtra && e.extra) continue;
+    const l = evBy.get(e.code);
+    if (l) l.push(e);
+    else evBy.set(e.code, [e]);
+  }
+  for (const l of evBy.values()) l.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+
+  // Score events of the last 90 days. Most keys count once (their worst value); buybacks add up to +10,
+  // supply contracts count their best value, 5% holding reports their net direction.
   function eventScore(code: string, dec: string): { score: number; why: string[] } {
-    let cap = false;
-    let law = false;
-    let ctl = false;
-    let b = 0;
+    const by: Record<string, number[]> = {};
     const why: string[] = [];
-    for (const e of input.events) {
-      if (e.code !== code) continue;
+    for (const e of evBy.get(code) ?? []) {
+      if (e.kind !== "score" || e.pts === undefined) continue;
       const diff = dayDiff(dec, e.date);
       if (!(diff > 0 && diff <= 90)) continue;
-      if (e.type === "capital") cap = true;
-      else if (e.type === "lawsuit") law = true;
-      else if (e.type === "control") ctl = true;
-      else if (e.type === "buyback") b += 5;
-      why.push(`${e.title} ${e.date}`);
+      (by[e.key] ??= []).push(e.pts);
+      why.push(`${e.label} ${e.date}`);
     }
-    return { score: (cap ? -15 : 0) + (law ? -5 : 0) + (ctl ? -10 : 0) + Math.min(b, 10), why };
+    let score = 0;
+    for (const [k, v] of Object.entries(by)) {
+      if (k === "buyback") score += Math.min(v.reduce((a, b) => a + b, 0), 10);
+      else if (k === "contract") score += Math.max(...v);
+      else if (k === "holder") {
+        const net = v.reduce((a, b) => a + b, 0);
+        score += net > 0 ? 5 : net < 0 ? -5 : 0;
+      } else score += Math.min(...v);
+    }
+    return { score, why };
+  }
+
+  // An active block (deal, halt, delisting review, audit, fraud, insolvency ...) as of a decision date.
+  function blockedBy(code: string, dec: string): FilingEvent | null {
+    const l = evBy.get(code);
+    if (!l) return null;
+    let hit: FilingEvent | null = null;
+    for (const e of l) {
+      if (e.date >= dec) break;
+      if (e.kind === "block" && dayDiff(dec, e.date) <= (e.days ?? 180)) hit = e;
+      else if (e.kind === "release" && hit && hit.key === e.key && e.date >= hit.date) hit = null;
+    }
+    return hit;
   }
 
   function macro(dec: string, j: number) {
@@ -316,9 +351,26 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
   function select(j: number, dec: string, noCorr: boolean) {
     const { scores } = qualityFor(dec);
     const cand: Pick[] = [];
+    const blocked: [string, string][] = [];
     for (const [c, s] of Object.entries(scores)) {
       const p = closesUpTo(c, j, 60);
       if (p.length < 21 || px[c]?.[j] === null || px[c]?.[j] === undefined) continue;
+      // Deal pending, trading halt, delisting review, audit opinion, fraud, insolvency ...
+      const blk = blockedBy(c, dec);
+      if (blk) {
+        blocked.push([name(c), `${blk.label} ${blk.date}`]);
+        continue;
+      }
+      // A price that barely moves (annualized 20-day volatility under 5%) is pinned, halted or about to be delisted.
+      const rr = plainRets(c, j, 20);
+      if (rr.length >= 10) {
+        const m = rr.reduce((a, b) => a + b, 0) / rr.length;
+        const sd = Math.sqrt(rr.reduce((a, b) => a + (b - m) ** 2, 0) / (rr.length - 1));
+        if (sd * Math.sqrt(250) < MIN_VOL) {
+          blocked.push([name(c), `변동성 ${r1(sd * Math.sqrt(250) * 100)}% (가격 고정)`]);
+          continue;
+        }
+      }
       const dd = p[p.length - 1] / Math.max(...p) - 1;
       const tr = dd > -0.15 ? 20 : dd > -0.3 ? 10 : 0;
       const ev = eventScore(c, dec).score;
@@ -339,7 +391,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
       }
       pick.push(x);
     }
-    return { pick, cand, skipped, eligible: Object.keys(scores).length };
+    return { pick, cand, skipped, blocked, eligible: Object.keys(scores).length };
   }
 
   function weights(pick: Pick[], j: number, exp: number): Record<string, number> {
@@ -423,7 +475,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
       const j = i - 1;
       const pd = dates[j];
       const { exp, sig } = macro(d, j);
-      const { pick, cand, skipped, eligible } = select(j, d, !!opts.noCorr);
+      const { pick, cand, skipped, blocked, eligible } = select(j, d, !!opts.noCorr);
       const w = weights(pick, j, exp);
       const NAV = navAt(j);
       const cur: Record<string, number> = {};
@@ -461,9 +513,26 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
         picks: pick.map((p) => ({ ...p, w: r1((w[p.code] ?? 0) * 100) })),
         nearMiss: cand.filter((x) => !pick.includes(x)).slice(0, 5).map((x) => ({ name: x.name, total: x.total })),
         corrSkipped: skipped,
+        blocked,
         actions: acts,
         eligible,
       });
+    }
+    // Delisted while held: its prices end for good. Settle at the last traded price.
+    for (const [c, p] of [...pos]) {
+      if (px[c]?.[i] !== null && px[c]?.[i] !== undefined) continue;
+      const arr = px[c] ?? [];
+      let later = false;
+      for (let k = i + 1; k < arr.length; k++) if (arr[k] !== null && arr[k] !== undefined) { later = true; break; }
+      if (!later && (lastPx[c] ?? 0) > 0) trade(c, -p.shares, lastPx[c], d, "상장폐지(시세 종료) 정리");
+    }
+    // A holding hit by a blocking disclosure (filed before today) is sold at today's close.
+    // A plain trading halt only stops new buying.
+    for (const [c, p] of [...pos]) {
+      const v = px[c]?.[i];
+      if (v === null || v === undefined) continue;
+      const blk = blockedBy(c, d);
+      if (blk && blk.key !== "halt") trade(c, -p.shares, v, d, `공시 제외: ${blk.label}`);
     }
     if (!opts.noStop) {
       for (const [c, p] of [...pos]) {

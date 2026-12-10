@@ -3,16 +3,16 @@
 //   KRX: one call per market per trading day (every listed issue in one answer)
 //   DART: corp codes, annual financials, industry codes, material-event filings
 //   FRED / ECOS: weekly US rates and spreads, KOSPI index, Korean base rate
-import { strFromU8, unzipSync } from "fflate";
 import { ecosSearch } from "@/lib/ecos";
 import { fredObservations } from "@/lib/fred";
 import { mapLimit } from "@/lib/krx";
-import type { EngineInput, FilingEvent, Financials, MacroWeek, StockInfo } from "./engine";
+import type { EngineInput, Financials, MacroWeek, StockInfo } from "./engine";
+import { corpCodes, dartJson } from "./dart";
+import { corpEvents, type EventStats } from "./events";
 
 type Market = "KOSPI" | "KOSDAQ";
 const KRX_HOSTS = ["https://data-dbg.krx.co.kr/svc/apis", "http://data-dbg.krx.co.kr/svc/apis"];
 const KRX_PATH: Record<Market, string> = { KOSPI: "/sto/stk_bydd_trd", KOSDAQ: "/sto/ksq_bydd_trd" };
-const DART = "https://opendart.fss.or.kr/api";
 
 // ---------- KRX (compact per-day snapshots, cached per instance)
 interface DaySnap {
@@ -93,55 +93,6 @@ function shiftDays(s: string, days: number) {
   const d = new Date(Date.UTC(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8)));
   d.setUTCDate(d.getUTCDate() + days);
   return ymd(d);
-}
-
-// ---------- DART
-async function dartJson(path: string, params: Record<string, string>, key: string): Promise<Record<string, unknown>> {
-  const u = new URL(`${DART}/${path}`);
-  u.searchParams.set("crtfc_key", key);
-  for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
-  let lastErr = "";
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const res = await fetch(u.toString(), { signal: AbortSignal.timeout(25000) });
-      const obj = JSON.parse(await res.text()) as Record<string, unknown>;
-      const st = String(obj.status ?? "");
-      if (st === "000" || st === "013") return obj; // 013 = no data
-      if (st === "010" || st === "011" || st === "012" || st === "901") throw new Error(`DART 인증 오류(${st}): dart_key를 확인하세요.`);
-      if (st === "020") {
-        lastErr = "DART 요청 한도 초과(020)";
-        await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
-        continue;
-      }
-      return obj;
-    } catch (e) {
-      if (e instanceof Error && e.message.startsWith("DART")) throw e;
-      lastErr = "DART 네트워크 오류 또는 시간 초과";
-      await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
-    }
-  }
-  throw new Error(lastErr);
-}
-
-let corpCache: { at: number; map: Map<string, string> } | null = null;
-async function corpCodes(key: string): Promise<Map<string, string>> {
-  if (corpCache && Date.now() - corpCache.at < 24 * 3600e3) return corpCache.map;
-  const res = await fetch(`${DART}/corpCode.xml?crtfc_key=${encodeURIComponent(key)}`, { signal: AbortSignal.timeout(40000) });
-  const buf = new Uint8Array(await res.arrayBuffer());
-  if (buf[0] !== 0x50 || buf[1] !== 0x4b) throw new Error("DART 고유번호 파일을 받지 못했습니다. dart_key를 확인하세요.");
-  const files = unzipSync(buf);
-  const xml = strFromU8(Object.values(files)[0]);
-  const map = new Map<string, string>();
-  const re = /<list>([\s\S]*?)<\/list>/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(xml))) {
-    const body = m[1];
-    const cc = /<corp_code>\s*([^<\s]+)\s*<\/corp_code>/.exec(body)?.[1];
-    const sc = /<stock_code>\s*([^<\s]*)\s*<\/stock_code>/.exec(body)?.[1];
-    if (cc && sc) map.set(sc, cc);
-  }
-  corpCache = { at: Date.now(), map };
-  return map;
 }
 
 // One periodic report for many companies. Income-statement values are year-to-date
@@ -349,44 +300,6 @@ function holdcoReason(name: string): string | null {
   return null;
 }
 
-async function filings(key: string, corpToCode: Map<string, string>, from: string, to: string): Promise<FilingEvent[]> {
-  const chunks: [string, string][] = [];
-  let s = from;
-  while (s <= to) {
-    const d = new Date(Date.UTC(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8)));
-    d.setUTCMonth(d.getUTCMonth() + 3);
-    d.setUTCDate(d.getUTCDate() - 1);
-    const e = ymd(d) < to ? ymd(d) : to;
-    chunks.push([s, e]);
-    s = shiftDays(e, 1);
-  }
-  const out: FilingEvent[] = [];
-  for (const [b, e] of chunks) {
-    const first = await dartJson("list.json", { bgn_de: b, end_de: e, pblntf_detail_ty: "B001", page_count: "100", page_no: "1" }, key);
-    const pages = Number(first.total_page ?? 1) || 1;
-    const lists: Record<string, string>[][] = [(first.list ?? []) as Record<string, string>[]];
-    const rest = Array.from({ length: Math.max(0, pages - 1) }, (_, i) => i + 2);
-    const more = await mapLimit(rest, 5, async (p) => {
-      const o = await dartJson("list.json", { bgn_de: b, end_de: e, pblntf_detail_ty: "B001", page_count: "100", page_no: String(p) }, key);
-      return (o.list ?? []) as Record<string, string>[];
-    });
-    lists.push(...more);
-    for (const r of lists.flat()) {
-      const code = corpToCode.get(r.corp_code);
-      if (!code) continue;
-      const t = String(r.report_nm ?? "").replace(/\s+/g, "");
-      const corrected = /정정|첨부추가/.test(t);
-      let type: FilingEvent["type"] | null = null;
-      if (/유상증자결정|전환사채권발행결정|신주인수권부사채권발행결정|교환사채권발행결정/.test(t)) type = "capital";
-      else if (/소송등의제기/.test(t)) type = "lawsuit";
-      else if (/최대주주변경/.test(t)) type = "control";
-      else if (/자기주식취득결정|주식소각결정/.test(t) && !/신탁|처분/.test(t) && !corrected) type = "buyback";
-      if (type) out.push({ date: r.rcept_dt, code, type, title: String(r.report_nm).trim() });
-    }
-  }
-  return out;
-}
-
 // ---------- assemble
 export interface BuildOptions {
   start: string;
@@ -395,6 +308,7 @@ export interface BuildOptions {
   kospiN: number;
   kosdaqN: number;
   krxParallel?: number;
+  eventBudgetMs?: number;
 }
 export interface BuildReport {
   timings: Record<string, number>;
@@ -403,6 +317,7 @@ export interface BuildReport {
   missingFinancials: Record<string, string[]>;
   carriedFinancials: Record<string, number>;
   filings: number;
+  eventStats: EventStats;
   hikes: string[];
 }
 
@@ -518,14 +433,13 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
     const t2 = Date.now();
     const cmap = await corpCodes(keys.dart);
     const corps = allCodes.filter((c) => cmap.has(c)).map((c) => ({ code: c, corp: cmap.get(c)! }));
-    const corpToCode = new Map(corps.map((c) => [c.corp, c.code]));
-    const [fin, sec, events] = await Promise.all([
+    const [fin, sec, ev] = await Promise.all([
       quarterlyFinancials(keys.dart, corps, o.start, o.end),
       sectors(keys.dart, corps),
-      filings(keys.dart, corpToCode, shiftDays(o.start, -95), o.end),
+      corpEvents(keys.dart, corps, shiftDays(o.start, -370), o.end, o.eventBudgetMs ?? 100000),
     ]);
     lap("dart", t2);
-    return { fin, sec, events };
+    return { fin, sec, events: ev.events, eventStats: ev.stats };
 
 };
   const macroStage = async () => {
@@ -561,7 +475,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
 };
   const [P, Dd, Mm] = await Promise.all([pricesStage(), dartStage(), macroStage()]);
   const { dates, px, corporateActions } = P;
-  const { fin, sec, events } = Dd;
+  const { fin, sec, events, eventStats } = Dd;
   const { macro, kospi, hikes } = Mm;
   for (const c of allCodes) stocks[c].sector = sec[c] ?? "?";
   timings.total = Math.round((Date.now() - t0) / 100) / 10;
@@ -589,6 +503,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
     ),
     carriedFinancials: fin.carried,
     filings: events.length,
+    eventStats,
     hikes,
   };
   return { input, report };

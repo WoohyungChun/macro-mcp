@@ -24,8 +24,11 @@ export function registerBacktestTools(server: McpServer) {
         ">200%, revenue <1,000억 excluded; quality score (max 60, percentile of ROE 30%, OPM 25%, low debt 15%,",
         "revenue growth 15%, operating-profit growth 15%) + trend (60-day drawdown: within -15% → 20, -30% → 10)",
         "(financials: latest periodic report after its legal filing deadline — annual 4/1, Q1 5/16, half 8/15, Q3 11/15 — trailing-12-month income, latest balance sheet, growth = year-to-date vs same period last year)",
-        "+ filings (90 days: rights issue/CB/BW/EB -15 once, lawsuit -5, largest-shareholder change -10,",
-        "buyback/cancellation +5 each up to +10); total ≥45, up to 10 names, skip correlation ≥0.85;",
+        "+ disclosure events from every DART filing of each company (90 days: rights issue/CB/BW/EB/capital reduction -15, largest-shareholder change -10,",
+        "unfaithful-disclosure designation -10, lawsuit -5, treasury-share sale -5, merger/split -5, buyback/cancellation +5 each up to +10,",
+        "5% holding report (general form) ±5 by direction, supply contract +5 (≥10% of revenue) / +10 (≥30%), contract cancelled -10);",
+        "blocking disclosures (share exchange, tender offer, delisting/listing review, administrative issue, audit opinion, embezzlement, default/rehabilitation, trading halt until lifted) exclude the name and sell a holding at the next close;",
+        "annualized 20-day volatility under 5% (price pinned) is left out; a holding whose prices end (delisted) is settled at its last price; total ≥45, up to 10 names, skip correlation ≥0.85;",
         "inverse 20-day volatility weights, 20% name cap, 30% sector cap (KSIC 3-digit from DART);",
         "macro signals set equity exposure 90/75/55%; -15% stop, NAV -10% halves every holding;",
         "weekly rebalance on the first trading day of each week at the prior close, 2%p band; costs 0.1%/0.2%.",
@@ -39,14 +42,15 @@ export function registerBacktestTools(server: McpServer) {
         kosdaq_n: z.number().int().min(0).max(300).default(150),
         variants: z.boolean().default(true).describe("Also rerun without stop rules / without the correlation filter"),
         krx_parallel: z.number().int().min(4).max(40).default(24).describe("Concurrent KRX requests (lower it if KRX starts refusing)"),
+        event_budget_sec: z.number().int().min(10).max(200).default(100).describe("Seconds allowed for reading supply-contract filings; the rest stay unscored"),
         detail: z.enum(["summary", "full"]).default("full").describe("full adds daily NAV, all trades and weekly decisions as CSV"),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel }) => {
+    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec }) => {
       try {
         const keys = { krx: resolveKrxKey(), dart: resolveDartKey(), ecos: resolveEcosKey(), fred: resolveFredKey() };
-        const { input, report } = await buildInput(keys, { start, end, universeDates: universe_dates, kospiN: kospi_n, kosdaqN: kosdaq_n, krxParallel: krx_parallel });
+        const { input, report } = await buildInput(keys, { start, end, universeDates: universe_dates, kospiN: kospi_n, kosdaqN: kosdaq_n, krxParallel: krx_parallel, eventBudgetMs: event_budget_sec * 1000 });
         const t = Date.now();
         const base = runBacktest(input);
         const runs: [string, EngineResult][] = [["규칙 그대로", base]];
@@ -54,6 +58,7 @@ export function registerBacktestTools(server: McpServer) {
           runs.push(["손절·NAV규칙 끔", runBacktest(input, { noStop: true })]);
           runs.push(["상관필터 끔", runBacktest(input, { noCorr: true })]);
           runs.push(["둘 다 끔", runBacktest(input, { noStop: true, noCorr: true })]);
+          runs.push(["5%·공급계약 공시 끔", runBacktest(input, { noExtra: true })]);
         }
         report.timings.engine = Math.round((Date.now() - t) / 100) / 10;
 
@@ -79,7 +84,7 @@ export function registerBacktestTools(server: McpServer) {
         const buys = base.trades.filter((x) => x.side === "매수").reduce((a, x) => a + x.amount, 0);
         const avgNav = nav.reduce((a, x) => a + x.nav, 0) / nav.length;
         out.push(
-          `평균 투자비중 ${((inv.reduce((a, b) => a + b, 0) / inv.length) * 100).toFixed(1)}% · 손절 ${base.trades.filter((x) => x.reason.startsWith("손절")).length}건 · NAV 규칙 ${new Set(base.trades.filter((x) => x.reason.startsWith("NAV")).map((x) => x.date)).size}회 · 회전율 ${(sells / avgNav).toFixed(1)}배 · 비용 ${won(buys * 0.001 + sells * 0.002)}원`
+          `평균 투자비중 ${((inv.reduce((a, b) => a + b, 0) / inv.length) * 100).toFixed(1)}% · 손절 ${base.trades.filter((x) => x.reason.startsWith("손절")).length}건 · 상장폐지 정리 ${base.trades.filter((x) => x.reason.startsWith("상장폐지")).length}건 · 공시 제외 매도 ${base.trades.filter((x) => x.reason.startsWith("공시 제외")).length}건 · NAV 규칙 ${new Set(base.trades.filter((x) => x.reason.startsWith("NAV")).map((x) => x.date)).size}회 · 회전율 ${(sells / avgNav).toFixed(1)}배 · 비용 ${won(buys * 0.001 + sells * 0.002)}원`
         );
 
         out.push(`\n### 월별 수익률 (%)`);
@@ -106,7 +111,13 @@ export function registerBacktestTools(server: McpServer) {
             .map(([k, v]) => `${k} 누락 ${v.length} · 이전 보고서 유지 ${report.carriedFinancials[k] ?? 0}`)
             .join(" / ")}`
         );
-        out.push(`- 주요사항 공시 반영 ${report.filings}건 · 기준금리 인상일 ${report.hikes.join(", ") || "없음"}`);
+        const blockedNames = new Set(base.decisions.flatMap((d) => d.blocked.map(([a]) => a)));
+        out.push(`- 딜·가격고정으로 제외된 종목 ${blockedNames.size}개: ${[...blockedNames].slice(0, 30).join(", ") || "없음"}`);
+        const es = report.eventStats;
+        out.push(
+          `- 공시: 조회 ${es.listed}건 중 반영 ${es.kept}건 (${Object.entries(es.byKey).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(", ")}) · 5% 보고 확인 ${es.holderChecked}건 · 공급계약 원문 확인 ${es.contractChecked}건(비율 미확인 ${es.contractUnknown}, 시간 제한으로 생략 ${es.contractSkipped})`
+        );
+        out.push(`- 반영 공시 ${report.filings}건 · 기준금리 인상일 ${report.hikes.join(", ") || "없음"}`);
         if (report.corporateActions.length)
           out.push(`- 주가 조정(분할·무상증자 등) ${report.corporateActions.length}건: ${report.corporateActions.slice(0, 25).map((c) => `${c.name} ${c.date} ×${c.ratio}`).join(", ")}`);
         out.push(`- 소요 시간(초): ${Object.entries(report.timings).map(([k, v]) => `${k} ${v}`).join(", ")}`);
@@ -119,7 +130,7 @@ export function registerBacktestTools(server: McpServer) {
 
         if (detail === "full") {
           out.push(
-            `\n### 주간 결정\n\`\`\`csv\ndate,exposure,signals,picks,corr_skip,actions\n${base.decisions
+            `\n### 주간 결정\n\`\`\`csv\ndate,exposure,signals,picks,corr_skip,blocked,actions\n${base.decisions
               .map((d) =>
                 [
                   d.date,
@@ -127,6 +138,7 @@ export function registerBacktestTools(server: McpServer) {
                   csv(d.signals.join(" · ") || "없음"),
                   csv(d.picks.map((p) => `${p.name} ${p.w}% (${p.total})`).join(" · ")),
                   csv(d.corrSkipped.map(([a, b]) => `${a}↔${b}`).join(" · ") || "-"),
+                  csv(d.blocked.map(([a, b]) => `${a}: ${b}`).join(" · ") || "-"),
                   csv(d.actions.join(" · ") || "변경 없음"),
                 ].join(",")
               )
