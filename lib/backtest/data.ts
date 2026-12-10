@@ -7,7 +7,7 @@ import { ecosSearch } from "@/lib/ecos";
 import { fredObservations } from "@/lib/fred";
 import { mapLimit } from "@/lib/krx";
 import type { EngineInput, Financials, MacroWeek, StockInfo } from "./engine";
-import { corpCodes, dartJson } from "./dart";
+import { corpCodes, dartCalls, dartJson, resetDartCalls } from "./dart";
 import { corpEvents, type EventStats } from "./events";
 
 type Market = "KOSPI" | "KOSDAQ";
@@ -338,6 +338,7 @@ export interface BuildReport {
 
 export async function buildInput(keys: { krx: string; dart: string; ecos: string; fred: string }, o: BuildOptions) {
   const t0 = Date.now();
+  resetDartCalls();
   const timings: Record<string, number> = {};
   const lap = (k: string, since: number) => (timings[k] = Math.round((Date.now() - since) / 100) / 10);
 
@@ -456,7 +457,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
     const [fin, sec, ev] = await Promise.all([
       quarterlyFinancials(keys.dart, corps, o.start, o.end),
       sectors(keys.dart, corps),
-      corpEvents(keys.dart, corps, shiftDays(o.start, -370), o.end, o.eventBudgetMs ?? 100000),
+      corpEvents(keys.dart, corps, shiftDays(o.start, -200), o.end, o.eventBudgetMs ?? 100000),
     ]);
     lap("dart", t2);
     return { fin, sec, events: ev.events, eventStats: ev.stats };
@@ -506,6 +507,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
     );
   for (const c of allCodes) stocks[c].sector = sec[c] ?? "?";
   timings.total = Math.round((Date.now() - t0) / 100) / 10;
+  timings.dart_calls = dartCalls;
 
   const input: EngineInput = {
     dates,

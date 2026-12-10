@@ -5,7 +5,7 @@
 //   ref     – recorded for reference only
 import { strFromU8, unzipSync } from "fflate";
 import { mapLimit } from "@/lib/krx";
-import { DART, dartJson } from "./dart";
+import { DART, dartJson, dartPace } from "./dart";
 import type { FilingEvent } from "./engine";
 
 export interface Rule {
@@ -110,6 +110,7 @@ export async function contractRatio(key: string, rcept: string): Promise<number 
   if (docCache.has(rcept)) return docCache.get(rcept)!;
   let v: number | null = null;
   try {
+    await dartPace();
     const res = await fetch(`${DART}/document.xml?crtfc_key=${encodeURIComponent(key)}&rcept_no=${rcept}`, { signal: AbortSignal.timeout(20000) });
     const buf = new Uint8Array(await res.arrayBuffer());
     if (buf[0] === 0x50 && buf[1] === 0x4b) {

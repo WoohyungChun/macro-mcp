@@ -3,6 +3,22 @@ import { strFromU8, unzipSync } from "fflate";
 
 export const DART = "https://opendart.fss.or.kr/api";
 
+// OpenDART blocks a server that sends requests too fast, so every request goes through one pacer:
+// at most one request start per DART_GAP_MS (about 12 a second, 720 a minute) per server instance.
+const DART_GAP_MS = 85;
+let nextSlot = 0;
+export let dartCalls = 0;
+export async function dartPace(): Promise<void> {
+  const now = Date.now();
+  const at = Math.max(now, nextSlot);
+  nextSlot = at + DART_GAP_MS;
+  dartCalls++;
+  if (at > now) await new Promise((r) => setTimeout(r, at - now));
+}
+export function resetDartCalls() {
+  dartCalls = 0;
+}
+
 export async function dartJson(path: string, params: Record<string, string>, key: string): Promise<Record<string, unknown>> {
   const u = new URL(`${DART}/${path}`);
   u.searchParams.set("crtfc_key", key);
@@ -10,6 +26,7 @@ export async function dartJson(path: string, params: Record<string, string>, key
   let lastErr = "";
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
+      await dartPace();
       const res = await fetch(u.toString(), { signal: AbortSignal.timeout(25000) });
       const obj = JSON.parse(await res.text()) as Record<string, unknown>;
       const st = String(obj.status ?? "");
@@ -33,6 +50,7 @@ export async function dartJson(path: string, params: Record<string, string>, key
 let corpCache: { at: number; map: Map<string, string> } | null = null;
 export async function corpCodes(key: string): Promise<Map<string, string>> {
   if (corpCache && Date.now() - corpCache.at < 24 * 3600e3) return corpCache.map;
+  await dartPace();
   const res = await fetch(`${DART}/corpCode.xml?crtfc_key=${encodeURIComponent(key)}`, { signal: AbortSignal.timeout(40000) });
   const buf = new Uint8Array(await res.arrayBuffer());
   if (buf[0] !== 0x50 || buf[1] !== 0x4b) throw new Error("DART 고유번호 파일을 받지 못했습니다. dart_key를 확인하세요.");
