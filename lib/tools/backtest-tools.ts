@@ -45,6 +45,7 @@ export function registerBacktestTools(server: McpServer) {
         krx_parallel: z.number().int().min(4).max(40).default(24).describe("Concurrent KRX requests (lower it if KRX starts refusing)"),
         price_source: z.enum(["auto", "fsc", "krx", "marcap"]).default("auto").describe("Daily prices: auto = 공공데이터포털 금융위원회_주식시세정보 (fsc_key in the connector URL; data from 2020-01-02) with KRX for days not yet published, or KRX only when there is no fsc_key; fsc / krx = that source only; marcap = the old GitHub dataset"),
         rebalance: z.enum(["week", "month", "quarter"]).default("month").describe("Rebalance frequency of the base run (the live fund uses month)"),
+        weighting_test: z.boolean().default(false).describe("Also compare weighting (inverse volatility / equal / score) × diversification (correlation filter / max 2 names per sector / both), using the base run's rebalance and the -15% stop"),
         trading: z.boolean().default(false).describe("Also compare daily signal trading: technical only / + disclosures / + macro / + quality top 60 (stop -15%, 10 slots, equal weight)"),
         matrix: z.boolean().default(false).describe("Also run a grid: per-name stop -5/-10/-15/-20%/none × rebalance weekly/monthly/quarterly (NAV -10% rule kept), plus a no-stop-no-NAV-rule row"),
         event_budget_sec: z.number().int().min(10).max(200).default(100).describe("Seconds allowed for reading supply-contract filings; the rest stay unscored"),
@@ -52,7 +53,7 @@ export function registerBacktestTools(server: McpServer) {
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source }) => {
+    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test }) => {
       try {
         const keys = { krx: resolveKrxKey(), dart: resolveDartKey(), ecos: resolveEcosKey(), fred: resolveFredKey(), fsc: optionalFscKey() };
         const { input, report } = await buildInput(keys, { start, end, universeDates: universe_dates, kospiN: kospi_n, kosdaqN: kosdaq_n, krxParallel: krx_parallel, eventBudgetMs: event_budget_sec * 1000, priceSource: price_source });
@@ -87,6 +88,23 @@ export function registerBacktestTools(server: McpServer) {
             tbl("최대낙폭 MDD %", (c) => c.mdd),
             tbl("샤프", (c) => c.sharpe),
             tbl("거래 건수 (손절 건수)", (c) => `${c.n} (${c.stops})`),
+          ];
+        }
+        let wtest: string[] = [];
+        if (weighting_test) {
+          const ws: [string, "invvol" | "equal" | "score"][] = [["변동성 역가중 (현재)", "invvol"], ["동일가중", "equal"], ["점수 비례", "score"]];
+          const ds: [string, "corr" | "sector2" | "both"][] = [["상관필터 (현재)", "corr"], ["업종당 2종목", "sector2"], ["둘 다", "both"]];
+          const rows: (string | number)[][] = [];
+          for (const [wl, w] of ws)
+            for (const [dl, dv] of ds) {
+              const r = runBacktest(input, { rebalance, weighting: w, diversify: dv });
+              const st = stats(r.nav.map((x) => x.nav));
+              const avgN = r.decisions.length ? Math.round((r.decisions.reduce((a, d) => a + d.picks.length, 0) / r.decisions.length) * 10) / 10 : 0;
+              rows.push([wl, dl, st.ret, st.mdd, st.vol, st.sharpe, r.trades.length, avgN]);
+            }
+          wtest = [
+            `\n### 비중 방식 × 분산 규칙 (리밸런싱 ${rebalance}, 종목 손절 -15%, NAV 규칙 유지)`,
+            mdTable(["비중", "분산", "수익률 %", "MDD %", "변동성 %", "샤프", "거래", "평균 편입 종목 수"], rows),
           ];
         }
         let trade: string[] = [];
@@ -140,6 +158,7 @@ export function registerBacktestTools(server: McpServer) {
         const sells = base.trades.filter((x) => x.side === "매도").reduce((a, x) => a + x.amount, 0);
         const buys = base.trades.filter((x) => x.side === "매수").reduce((a, x) => a + x.amount, 0);
         const avgNav = nav.reduce((a, x) => a + x.nav, 0) / nav.length;
+        out.push(...wtest);
         out.push(...trade);
         out.push(...grid);
         out.push(

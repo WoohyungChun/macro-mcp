@@ -62,6 +62,8 @@ export interface EngineOptions {
   stopPct?: number | null; // per-name stop below the average cost (default 0.15); null = no per-name stop
   navRule?: boolean; // NAV -10% from the peak halves every holding (default true)
   rebalance?: "week" | "month" | "quarter"; // how often the portfolio is rebuilt (default week)
+  weighting?: "invvol" | "equal" | "score"; // inverse 20-day volatility (default), equal, or by total score
+  diversify?: "corr" | "sector2" | "both"; // correlation ≥0.85 filter (default), at most 2 names per sector, or both
   capital?: number;
 }
 
@@ -384,7 +386,16 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
     const skipped: [string, string][] = [];
     for (const x of cand) {
       if (x.total < 45 || pick.length >= 10) break;
-      if (!noCorr) {
+      const div = opts.diversify ?? "corr";
+      if (div !== "corr") {
+        const sec = stocks[x.code]?.sector ?? "?";
+        const same = pick.filter((p) => (stocks[p.code]?.sector ?? "?") === sec);
+        if (same.length >= 2) {
+          skipped.push([x.name, `${same.map((p) => p.name).join("·")} (같은 업종 2종목)`]);
+          continue;
+        }
+      }
+      if (!noCorr && div !== "sector2") {
         const r = alignedRets(x.code, j, 60);
         const bad = pick.find((p) => corr(r, alignedRets(p.code, j, 60)) >= 0.85);
         if (bad) {
@@ -400,10 +411,15 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
   function weights(pick: Pick[], j: number, exp: number): Record<string, number> {
     if (!pick.length) return {};
     const inv: Record<string, number> = {};
+    const scheme = opts.weighting ?? "invvol";
     for (const p of pick) {
-      const r = plainRets(p.code, j, 20);
-      const sd = r.length >= 5 ? stdev(r) : NaN;
-      inv[p.code] = Number.isFinite(sd) && sd > 0 ? 1 / sd : 0;
+      if (scheme === "equal") inv[p.code] = 1;
+      else if (scheme === "score") inv[p.code] = Math.max(p.total, 0);
+      else {
+        const r = plainRets(p.code, j, 20);
+        const sd = r.length >= 5 ? stdev(r) : NaN;
+        inv[p.code] = Number.isFinite(sd) && sd > 0 ? 1 / sd : 0;
+      }
     }
     const s = Object.values(inv).reduce((a, b) => a + b, 0);
     const w: Record<string, number> = {};
