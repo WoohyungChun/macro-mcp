@@ -32,11 +32,14 @@ export function classify(rawTitle: string): Rule {
   // releases
   if (/매매거래정지해제/.test(t)) return { kind: "release", key: "halt", label: "거래정지 해제" };
   if (/관리종목(지정)?해제/.test(t)) return { kind: "release", key: "admin", label: "관리종목 해제" };
+  if (/상장적격성|실질심사|상장폐지/.test(t) && /대상제외|제외결정|미해당|해당되지|해당없음|비해당|상장유지|사유해소/.test(t))
+    return { kind: "release", key: "delist", label: "실질심사 해당 없음·상장유지" };
 
   // blocks
   if (/주식교환|주식이전|포괄적교환/.test(t)) return { kind: "block", key: "deal", label: "주식교환·이전", days: 180 };
   if (/공개매수신고서/.test(t) && !corr) return { kind: "block", key: "deal", label: "공개매수", days: 180 };
-  if (/상장폐지|상장적격성|실질심사|개선기간/.test(t) && !/취소|사유해소|미해당|해당되지/.test(t))
+  if (/상장폐지|상장적격성|실질심사|개선기간/.test(t) && /우려/.test(t)) return ref("delist_warn", "상장폐지 우려 안내");
+  if (/상장폐지|상장적격성|실질심사|개선기간/.test(t) && !/취소|사유해소|미해당|해당되지|해당없음|비해당|대상제외|제외결정/.test(t))
     return { kind: "block", key: "delist", label: "상장폐지·실질심사", days: 365 };
   if (/관리종목지정/.test(t) && !/우려|해제/.test(t)) return { kind: "block", key: "admin", label: "관리종목 지정", days: 365 };
   if (/감사의견(거절|부적정|한정)|의견거절|부적정의견|한정의견|감사범위제한/.test(t))
@@ -50,6 +53,7 @@ export function classify(rawTitle: string): Rule {
   if (/불성실공시법인지정/.test(t) && !/예고|취소/.test(t)) return { kind: "score", key: "unfaithful", label: "불성실공시법인", pts: -10 };
   if (/유상증자결정|전환사채권발행결정|신주인수권부사채권발행결정|교환사채권발행결정|감자결정/.test(t))
     return { kind: "score", key: "capital", label: "증자·사채·감자", pts: -15 };
+  if (/최대주주변경/.test(t) && /담보/.test(t)) return ref("pledge", "최대주주 주식담보 계약");
   if (/최대주주변경/.test(t)) return { kind: "score", key: "control", label: "최대주주 변경", pts: -10 };
   if (/소송등의제기/.test(t)) return { kind: "score", key: "lawsuit", label: "소송 제기", pts: -5 };
   if (/자기주식취득결정|주식소각결정/.test(t) && !/신탁|처분/.test(t))
