@@ -104,6 +104,28 @@ async function holderRows(key: string, corp: string) {
   return m;
 }
 
+// Older filings are EUC-KR: read the XML declaration, and fall back to EUC-KR when the bytes are not valid UTF-8.
+function decodeXml(b: Uint8Array): string {
+  const head = new TextDecoder("latin1").decode(b.subarray(0, 200));
+  const enc = /encoding\s*=\s*["']([^"']+)["']/i.exec(head)?.[1]?.toLowerCase();
+  if (enc && enc !== "utf-8" && enc !== "utf8") {
+    try {
+      return new TextDecoder(enc === "ks_c_5601-1987" ? "euc-kr" : enc).decode(b);
+    } catch {
+      /* unknown label: try below */
+    }
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(b);
+  } catch {
+    try {
+      return new TextDecoder("euc-kr").decode(b);
+    } catch {
+      return strFromU8(b);
+    }
+  }
+}
+
 // Plain text of a filing (document.xml is a zip of the filing's XML parts).
 const textCache = new Map<string, string | null>();
 export async function docText(key: string, rcept: string): Promise<string | null> {
@@ -115,8 +137,9 @@ export async function docText(key: string, rcept: string): Promise<string | null
     const buf = new Uint8Array(await res.arrayBuffer());
     if (buf[0] === 0x50 && buf[1] === 0x4b) {
       t = Object.values(unzipSync(buf))
-        .map((f) => strFromU8(f))
+        .map(decodeXml)
         .join(" ")
+        .replace(/<style[\s\S]*?<\/style>/gi, " ")
         .replace(/<[^>]+>/g, " ")
         .replace(/&nbsp;|&#160;/g, " ")
         .replace(/&amp;/g, "&")
