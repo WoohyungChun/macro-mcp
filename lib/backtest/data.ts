@@ -10,7 +10,7 @@ import type { EngineInput, Financials, MacroWeek, StockInfo } from "./engine";
 import { corpCodes, dartCalls, dartJson, resetDartCalls } from "./dart";
 import { corpEvents, type EventStats } from "./events";
 
-import { marcapDay, marcapYear, type DaySnap, type Market } from "./marcap";
+import { marcapDay, marcapLastError, marcapYear, type DaySnap, type Market } from "./marcap";
 const KRX_HOSTS = ["https://data-dbg.krx.co.kr/svc/apis", "http://data-dbg.krx.co.kr/svc/apis"];
 const KRX_PATH: Record<Market, string> = { KOSPI: "/sto/stk_bydd_trd", KOSDAQ: "/sto/ksq_bydd_trd" };
 
@@ -97,10 +97,18 @@ async function daySnap(key: string, market: Market, date: string, src: PriceSour
       srcCount.marcap++;
       return m;
     }
-    if (src === "marcap") return EMPTY;
+    if (src === "marcap") {
+      if (marcapLastError) throw new Error(`marcap 데이터를 받지 못했습니다: ${marcapLastError}`);
+      return EMPTY;
+    }
   }
   srcCount.krx++;
-  return krxDay(key, market, date, emptyRetries);
+  try {
+    return await krxDay(key, market, date, emptyRetries);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    throw new Error(src === "auto" && marcapLastError ? `${msg} · marcap: ${marcapLastError}` : msg);
+  }
 }
 
 function weekdays(from: string, to: string): string[] {

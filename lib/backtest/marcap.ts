@@ -1,7 +1,9 @@
 // Daily prices and market caps from the public marcap dataset (github.com/FinanceData/marcap):
-// one gzip CSV per year with every KOSPI / KOSDAQ / KONEX issue for every trading day since 1995.
+// one Parquet file per year (data/marcap-YYYY.parquet; older copies were gzip CSV) with every
+// KOSPI / KOSDAQ / KONEX issue for every trading day since 1995.
 // A whole year is one download, so a backtest needs 2–3 files instead of hundreds of KRX calls.
 import { gunzipSync } from "fflate";
+import { parquetReadObjects } from "hyparquet";
 
 export type Market = "KOSPI" | "KOSDAQ";
 export interface DaySnap {
@@ -21,6 +23,7 @@ export interface MarcapYear {
 const REPO = "FinanceData/marcap";
 const UA = { "User-Agent": "macro-mcp-backtest" };
 let listing: Promise<Record<number, { name: string; url: string }>> | null = null;
+export let marcapLastError = "";
 const years = new Map<number, Promise<MarcapYear | null>>();
 
 async function listFiles(): Promise<Record<number, { name: string; url: string }>> {
@@ -31,7 +34,8 @@ async function listFiles(): Promise<Record<number, { name: string; url: string }
       const arr = (await res.json()) as { name: string; download_url: string | null }[];
       for (const f of arr) {
         const m = /(\d{4})/.exec(f.name);
-        if (m && /\.csv(\.gz)?$/.test(f.name) && f.download_url) out[+m[1]] = { name: f.name, url: f.download_url };
+        if (m && /\.(parquet|csv(\.gz)?)$/.test(f.name) && f.download_url && !(out[+m[1]]?.name.endsWith(".parquet")))
+          out[+m[1]] = { name: f.name, url: f.download_url };
       }
     }
   } catch {
@@ -43,24 +47,31 @@ async function listFiles(): Promise<Record<number, { name: string; url: string }
 async function download(year: number): Promise<{ bytes: Uint8Array; url: string } | null> {
   listing ??= listFiles();
   const files = await listing;
-  const name = files[year]?.name ?? `marcap-${year}.csv.gz`;
+  const names = files[year] ? [files[year].name] : [`marcap-${year}.parquet`, `marcap-${year}.csv.gz`];
   const urls = [
     files[year]?.url,
-    `https://raw.githubusercontent.com/${REPO}/master/data/${name}`,
-    `https://media.githubusercontent.com/media/${REPO}/master/data/${name}`,
+    ...names.flatMap((name) => [
+      `https://raw.githubusercontent.com/${REPO}/master/data/${name}`,
+      `https://media.githubusercontent.com/media/${REPO}/master/data/${name}`,
+    ]),
   ].filter((u): u is string => !!u);
+  const errs: string[] = [];
   for (const url of urls) {
     try {
       const res = await fetch(url, { headers: UA, signal: AbortSignal.timeout(60000) });
-      if (!res.ok) continue;
+      if (!res.ok) {
+        errs.push(`${url.split("/").slice(-1)[0]} HTTP ${res.status}`);
+        continue;
+      }
       const bytes = new Uint8Array(await res.arrayBuffer());
       // A Git LFS pointer is a short text file, not the data: try the next address.
       if (bytes.length < 1024 && new TextDecoder().decode(bytes).startsWith("version https://git-lfs")) continue;
       return { bytes, url };
-    } catch {
-      /* next address */
+    } catch (e) {
+      errs.push(`${url.split("/").slice(-1)[0]} ${e instanceof Error ? e.message : "오류"}`);
     }
   }
+  marcapLastError = `${year}년 파일을 받지 못함 (${errs.slice(0, 3).join("; ")})`;
   return null;
 }
 
@@ -134,6 +145,58 @@ function parse(text: string, url: string): MarcapYear {
   return { days, first, last, url };
 }
 
+const toYmd = (v: unknown): string => {
+  if (v instanceof Date) return v.toISOString().slice(0, 10).replace(/-/g, "");
+  if (typeof v === "bigint") {
+    // nanoseconds or microseconds since the epoch
+    const n = Number(v);
+    const ms = n > 1e17 ? n / 1e6 : n > 1e14 ? n / 1e3 : n;
+    return new Date(ms).toISOString().slice(0, 10).replace(/-/g, "");
+  }
+  if (typeof v === "number") return new Date(v > 1e14 ? v / 1e3 : v).toISOString().slice(0, 10).replace(/-/g, "");
+  return String(v ?? "").slice(0, 10).replace(/-/g, "");
+};
+const num = (v: unknown) => (typeof v === "bigint" ? Number(v) : Number(v));
+
+async function parseParquet(buf: ArrayBuffer, url: string): Promise<MarcapYear> {
+  const want = ["Date", "Code", "Name", "Close", "Changes", "Marcap", "MarketId", "Market"];
+  let rows: Record<string, unknown>[];
+  try {
+    rows = (await parquetReadObjects({ file: buf, columns: want })) as Record<string, unknown>[];
+  } catch {
+    rows = (await parquetReadObjects({ file: buf })) as Record<string, unknown>[];
+  }
+  type Acc = { code: string[]; name: string[]; close: number[]; base: number[]; cap: number[] };
+  const acc = new Map<string, Acc>();
+  let first = "99999999";
+  let last = "00000000";
+  for (const r of rows) {
+    const mk = String(r.MarketId ?? "");
+    const mn = String(r.Market ?? "");
+    const market: Market | null = mk === "STK" || mn === "KOSPI" ? "KOSPI" : mk === "KSQ" || mn.startsWith("KOSDAQ") ? "KOSDAQ" : null;
+    if (!market) continue;
+    const date = toYmd(r.Date);
+    if (date.length !== 8) continue;
+    if (date < first) first = date;
+    if (date > last) last = date;
+    const key = `${market}:${date}`;
+    let a = acc.get(key);
+    if (!a) acc.set(key, (a = { code: [], name: [], close: [], base: [], cap: [] }));
+    const close = num(r.Close);
+    const chg = num(r.Changes);
+    a.code.push(String(r.Code ?? "").trim().padStart(6, "0"));
+    a.name.push(String(r.Name ?? ""));
+    a.close.push(close > 0 ? close : NaN);
+    a.base.push(close > 0 && Number.isFinite(chg) && close - chg > 0 ? close - chg : NaN);
+    a.cap.push(num(r.Marcap));
+  }
+  if (!acc.size) throw new Error(`marcap 파일에서 KOSPI·KOSDAQ 행을 찾지 못했습니다 (열: ${Object.keys(rows[0] ?? {}).join(",")})`);
+  const days = new Map<string, DaySnap>();
+  for (const [k, a] of acc)
+    days.set(k, { code: a.code, name: a.name, close: Float64Array.from(a.close), base: Float64Array.from(a.base), cap: Float64Array.from(a.cap) });
+  return { days, first, last, url };
+}
+
 export function marcapYear(year: number): Promise<MarcapYear | null> {
   let p = years.get(year);
   if (!p) {
@@ -141,10 +204,16 @@ export function marcapYear(year: number): Promise<MarcapYear | null> {
       const got = await download(year);
       if (!got) return null;
       const b = got.bytes;
+      // Parquet files start with "PAR1"
+      if (b[0] === 0x50 && b[1] === 0x41 && b[2] === 0x52 && b[3] === 0x31)
+        return parseParquet(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer, got.url);
       const raw = b[0] === 0x1f && b[1] === 0x8b ? gunzipSync(b) : b;
       return parse(new TextDecoder().decode(raw), got.url);
     })()
-      .catch(() => null)
+      .catch((e) => {
+        marcapLastError = `${year}년 파일 해석 실패: ${e instanceof Error ? e.message : String(e)}`;
+        return null;
+      })
       .then((v) => {
         if (!v) years.delete(year); // let a later run try again
         return v;
