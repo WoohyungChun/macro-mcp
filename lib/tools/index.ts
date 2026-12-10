@@ -25,6 +25,7 @@ function registerStatusTool(server: McpServer) {
           `FRED: ${s.fred ? "연결됨" : "키 없음 (URL에 fred_key=... 추가)"}`,
           `KRX 주가: ${s.krx ? "연결됨" : "키 없음 (URL에 krx_key=... 추가)"}`,
           `OpenDART (백테스트용): ${s.dart ? "연결됨" : "키 없음 (URL에 dart_key=... 추가)"}`,
+          `공공데이터포털 주식시세 (백테스트 시세용): ${s.fsc ? "연결됨" : "키 없음 (URL에 fsc_key=... 추가, 없으면 KRX로 받음)"}`,
         ].join("\n")
       );
     }

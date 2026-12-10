@@ -1,0 +1,90 @@
+// Daily prices from 공공데이터포털 '금융위원회_주식시세정보' (GetStockSecuritiesInfoService_V2/getStockPriceInfo_V2).
+// One call per day returns every listed issue (about 2,500–2,800 rows); data starts in 2020 and each
+// day is published the next business day after 1 PM. Checked against a live answer on 2026-12-10:
+//   {"response":{"header":{"resultCode":"00",...},"body":{"totalCount":2786,"items":{"item":[{"basDt":"20240102",
+//    "srtnCd":"900110","itmsNm":"...","mrktCtg":"KOSDAQ","clpr":"123","vs":"2","fltRt":"1.65",...,"mrktTotAmt":"49437642150"}]}}}}
+import type { DaySnap, Market } from "./marcap";
+
+const URL_BASE = "https://apis.data.go.kr/1160100/GetStockSecuritiesInfoService_V2/getStockPriceInfo_V2";
+export const FSC_FIRST_DATE = "20200102";
+
+type Item = Record<string, string>;
+const cache = new Map<string, { KOSPI: DaySnap; KOSDAQ: DaySnap } | "empty">();
+
+function build(items: Item[]): { KOSPI: DaySnap; KOSDAQ: DaySnap } {
+  const acc: Record<Market, { code: string[]; name: string[]; close: number[]; base: number[]; cap: number[] }> = {
+    KOSPI: { code: [], name: [], close: [], base: [], cap: [] },
+    KOSDAQ: { code: [], name: [], close: [], base: [], cap: [] },
+  };
+  for (const it of items) {
+    const m = String(it.mrktCtg ?? "");
+    const market: Market | null = m === "KOSPI" ? "KOSPI" : m.startsWith("KOSDAQ") ? "KOSDAQ" : null;
+    if (!market) continue;
+    const close = Number(it.clpr);
+    const vs = Number(it.vs);
+    const a = acc[market];
+    a.code.push(String(it.srtnCd ?? "").trim());
+    a.name.push(String(it.itmsNm ?? ""));
+    a.close.push(close > 0 ? close : NaN);
+    a.base.push(close > 0 && Number.isFinite(vs) && close - vs > 0 ? close - vs : NaN);
+    a.cap.push(Number(it.mrktTotAmt));
+  }
+  const snap = (a: (typeof acc)["KOSPI"]): DaySnap => ({
+    code: a.code,
+    name: a.name,
+    close: Float64Array.from(a.close),
+    base: Float64Array.from(a.base),
+    cap: Float64Array.from(a.cap),
+  });
+  return { KOSPI: snap(acc.KOSPI), KOSDAQ: snap(acc.KOSDAQ) };
+}
+
+const inflight = new Map<string, Promise<{ KOSPI: DaySnap; KOSDAQ: DaySnap } | "empty">>();
+
+// Both markets of one day in one call. "empty" = no rows that day (holiday, or not yet published).
+export function fscDay(key: string, date: string): Promise<{ KOSPI: DaySnap; KOSDAQ: DaySnap } | "empty"> {
+  const hit = cache.get(date);
+  if (hit) return Promise.resolve(hit);
+  let p = inflight.get(date);
+  if (p) return p;
+  p = (async () => {
+    const u = new URL(URL_BASE);
+    u.searchParams.set("serviceKey", key);
+    u.searchParams.set("resultType", "json");
+    u.searchParams.set("numOfRows", "5000");
+    u.searchParams.set("pageNo", "1");
+    u.searchParams.set("basDt", date);
+    let last = "";
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await fetch(u.toString(), { signal: AbortSignal.timeout(30000) });
+        const text = await res.text();
+        if (text.includes("SERVICE_KEY_IS_NOT_REGISTERED") || text.includes("SERVICE_ACCESS_DENIED"))
+          throw new Error("공공데이터포털 인증 실패: fsc_key(Encoding 키)와 '금융위원회_주식시세정보' 활용신청을 확인하세요.");
+        if (text.includes("LIMITED_NUMBER_OF_SERVICE_REQUESTS")) throw new Error("공공데이터포털 하루 호출 한도(10,000건)를 넘었습니다.");
+        const j = JSON.parse(text) as { response?: { header?: { resultCode?: string; resultMsg?: string }; body?: { items?: { item?: Item[] | Item } | "" } } };
+        const code = j.response?.header?.resultCode;
+        if (code !== "00") {
+          last = `공공데이터포털 오류 ${code ?? "?"} ${j.response?.header?.resultMsg ?? ""}`;
+          await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+          continue;
+        }
+        const raw = typeof j.response?.body?.items === "object" ? j.response.body.items.item : undefined;
+        const items = Array.isArray(raw) ? raw : raw ? [raw] : [];
+        const out = items.length ? build(items) : ("empty" as const);
+        // A recent empty day may only be unpublished yet: do not remember it.
+        const age = (Date.now() - Date.UTC(+date.slice(0, 4), +date.slice(4, 6) - 1, +date.slice(6, 8))) / 86400000;
+        if (out !== "empty" || age > 6) cache.set(date, out);
+        if (cache.size > 800) cache.delete(cache.keys().next().value as string);
+        return out;
+      } catch (e) {
+        if (e instanceof Error && e.message.startsWith("공공데이터포털")) throw e;
+        last = `공공데이터포털 네트워크 오류 또는 시간 초과 (${date})`;
+        await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+      }
+    }
+    throw new Error(last);
+  })().finally(() => inflight.delete(date));
+  inflight.set(date, p);
+  return p;
+}

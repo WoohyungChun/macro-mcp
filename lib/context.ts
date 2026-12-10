@@ -8,6 +8,7 @@ interface RequestKeys {
   fredKey?: string;
   krxKey?: string;
   dartKey?: string;
+  fscKey?: string;
 }
 
 const requestContext = new AsyncLocalStorage<RequestKeys>();
@@ -19,6 +20,7 @@ export function runWithRequestKeys<T>(keys: RequestKeys, fn: () => T): T {
       fredKey: keys.fredKey || undefined,
       krxKey: keys.krxKey || undefined,
       dartKey: keys.dartKey || undefined,
+      fscKey: keys.fscKey || undefined,
     },
     fn
   );
@@ -64,12 +66,18 @@ export function resolveDartKey(toolKey?: string): string {
   return key;
 }
 
-export function keyStatus(): { ecos: boolean; fred: boolean; krx: boolean; dart: boolean } {
+// 공공데이터포털(금융위원회_주식시세정보) key: optional, used for backtest price history.
+export function optionalFscKey(): string | undefined {
+  return requestContext.getStore()?.fscKey || process.env.FSC_API_KEY || undefined;
+}
+
+export function keyStatus(): { ecos: boolean; fred: boolean; krx: boolean; dart: boolean; fsc: boolean } {
   const store = requestContext.getStore();
   return {
     ecos: !!(store?.ecosKey || process.env.ECOS_API_KEY),
     fred: !!(store?.fredKey || process.env.FRED_API_KEY),
     krx: !!(store?.krxKey || process.env.KRX_API_KEY),
     dart: !!(store?.dartKey || process.env.DART_API_KEY),
+    fsc: !!(store?.fscKey || process.env.FSC_API_KEY),
   };
 }

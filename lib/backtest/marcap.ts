@@ -26,10 +26,12 @@ let listing: Promise<Record<number, { name: string; url: string }>> | null = nul
 export let marcapLastError = "";
 const years = new Map<number, Promise<MarcapYear | null>>();
 
+let listStatus = "";
 async function listFiles(): Promise<Record<number, { name: string; url: string }>> {
   const out: Record<number, { name: string; url: string }> = {};
   try {
     const res = await fetch(`https://api.github.com/repos/${REPO}/contents/data`, { headers: { ...UA, Accept: "application/vnd.github+json" }, signal: AbortSignal.timeout(15000) });
+    listStatus = `목록 API HTTP ${res.status}`;
     if (res.ok) {
       const arr = (await res.json()) as { name: string; download_url: string | null }[];
       for (const f of arr) {
@@ -38,8 +40,8 @@ async function listFiles(): Promise<Record<number, { name: string; url: string }
           out[+m[1]] = { name: f.name, url: f.download_url };
       }
     }
-  } catch {
-    /* fall back to the usual file name */
+  } catch (e) {
+    listStatus = `목록 API ${e instanceof Error ? e.message : "오류"}`;
   }
   return out;
 }
@@ -50,17 +52,20 @@ async function download(year: number): Promise<{ bytes: Uint8Array; url: string 
   const names = files[year] ? [files[year].name] : [`marcap-${year}.parquet`, `marcap-${year}.csv.gz`];
   const urls = [
     files[year]?.url,
-    ...names.flatMap((name) => [
-      `https://raw.githubusercontent.com/${REPO}/master/data/${name}`,
-      `https://media.githubusercontent.com/media/${REPO}/master/data/${name}`,
-    ]),
+    ...names.flatMap((name) =>
+      ["master", "main"].flatMap((br) => [
+        `https://github.com/${REPO}/raw/${br}/data/${name}`, // follows redirects, handles Git LFS
+        `https://raw.githubusercontent.com/${REPO}/${br}/data/${name}`,
+        `https://media.githubusercontent.com/media/${REPO}/${br}/data/${name}`,
+      ])
+    ),
   ].filter((u): u is string => !!u);
   const errs: string[] = [];
   for (const url of urls) {
     try {
       const res = await fetch(url, { headers: UA, signal: AbortSignal.timeout(60000) });
       if (!res.ok) {
-        errs.push(`${url.split("/").slice(-1)[0]} HTTP ${res.status}`);
+        errs.push(`${url.replace("https://", "").split("/").slice(0, 1)[0]}…/${url.split("/").slice(-3).join("/")} HTTP ${res.status}`);
         continue;
       }
       const bytes = new Uint8Array(await res.arrayBuffer());
@@ -71,7 +76,7 @@ async function download(year: number): Promise<{ bytes: Uint8Array; url: string 
       errs.push(`${url.split("/").slice(-1)[0]} ${e instanceof Error ? e.message : "오류"}`);
     }
   }
-  marcapLastError = `${year}년 파일을 받지 못함 (${errs.slice(0, 3).join("; ")})`;
+  marcapLastError = `${year}년 파일을 받지 못함 (${listStatus}; ${errs.slice(0, 6).join("; ")})`;
   return null;
 }
 

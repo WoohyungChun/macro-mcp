@@ -10,7 +10,8 @@ import type { EngineInput, Financials, MacroWeek, StockInfo } from "./engine";
 import { corpCodes, dartCalls, dartJson, resetDartCalls } from "./dart";
 import { corpEvents, type EventStats } from "./events";
 
-import { marcapDay, marcapLastError, marcapYear, type DaySnap, type Market } from "./marcap";
+import { marcapDay, marcapLastError, type DaySnap, type Market } from "./marcap";
+import { FSC_FIRST_DATE, fscDay } from "./fsc";
 const KRX_HOSTS = ["https://data-dbg.krx.co.kr/svc/apis", "http://data-dbg.krx.co.kr/svc/apis"];
 const KRX_PATH: Record<Market, string> = { KOSPI: "/sto/stk_bydd_trd", KOSDAQ: "/sto/ksq_bydd_trd" };
 
@@ -83,11 +84,29 @@ async function krxDay(key: string, market: Market, date: string, emptyRetries = 
   throw new Error(`${lastErr} (${market} ${date})`);
 }
 
-// ---------- price source: marcap first (one file per year), KRX for days marcap does not have yet
-export type PriceSource = "auto" | "marcap" | "krx";
-const srcCount = { marcap: 0, krx: 0, holiday: 0 };
-async function daySnap(key: string, market: Market, date: string, src: PriceSource, emptyRetries = 1): Promise<DaySnap> {
-  if (src !== "krx") {
+// ---------- price source
+//   auto   : 공공데이터포털 (fsc_key) for 2020-01-02 onward, KRX for recent days it has not published yet
+//            and for everything when no fsc_key is given
+//   fsc    : 공공데이터포털 only;  krx : KRX only;  marcap : the marcap GitHub dataset (no longer online)
+export type PriceSource = "auto" | "fsc" | "krx" | "marcap";
+const srcCount = { fsc: 0, marcap: 0, krx: 0, holiday: 0 };
+const daysAgo = (d: string) => (Date.now() - Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8))) / 86400000;
+async function daySnap(keys: { krx: string; fsc?: string }, market: Market, date: string, src: PriceSource, emptyRetries = 1): Promise<DaySnap> {
+  if ((src === "auto" || src === "fsc") && keys.fsc && date >= FSC_FIRST_DATE) {
+    const f = await fscDay(keys.fsc, date);
+    if (f !== "empty") {
+      srcCount.fsc++;
+      return f[market];
+    }
+    // Not published yet (it appears the next business day after 1 PM): ask KRX. Older empty days are holidays.
+    if (src === "fsc" || daysAgo(date) > 6) {
+      srcCount.holiday++;
+      return EMPTY;
+    }
+  } else if (src === "fsc") {
+    throw new Error(keys.fsc ? `공공데이터포털 시세는 ${FSC_FIRST_DATE}부터 있습니다.` : "price_source=fsc에는 커넥터 URL의 fsc_key가 필요합니다.");
+  }
+  if (src === "marcap") {
     const m = await marcapDay(market, date);
     if (m === "holiday") {
       srcCount.holiday++;
@@ -97,18 +116,10 @@ async function daySnap(key: string, market: Market, date: string, src: PriceSour
       srcCount.marcap++;
       return m;
     }
-    if (src === "marcap") {
-      if (marcapLastError) throw new Error(`marcap 데이터를 받지 못했습니다: ${marcapLastError}`);
-      return EMPTY;
-    }
+    throw new Error(`marcap 데이터를 받지 못했습니다: ${marcapLastError || date}`);
   }
   srcCount.krx++;
-  try {
-    return await krxDay(key, market, date, emptyRetries);
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    throw new Error(src === "auto" && marcapLastError ? `${msg} · marcap: ${marcapLastError}` : msg);
-  }
+  return krxDay(keys.krx, market, date, emptyRetries);
 }
 
 function weekdays(from: string, to: string): string[] {
@@ -358,16 +369,11 @@ export interface BuildReport {
   hikes: string[];
 }
 
-export async function buildInput(keys: { krx: string; dart: string; ecos: string; fred: string }, o: BuildOptions) {
+export async function buildInput(keys: { krx: string; dart: string; ecos: string; fred: string; fsc?: string }, o: BuildOptions) {
   const t0 = Date.now();
   resetDartCalls();
   const src: PriceSource = o.priceSource ?? "auto";
-  srcCount.marcap = srcCount.krx = srcCount.holiday = 0;
-  if (src !== "krx") {
-    // Start the yearly downloads now so they overlap with the other stages.
-    const y0 = +shiftDays(o.start, -100).slice(0, 4);
-    for (let y = y0; y <= +o.end.slice(0, 4); y++) void marcapYear(y);
-  }
+  srcCount.fsc = srcCount.marcap = srcCount.krx = srcCount.holiday = 0;
   const timings: Record<string, number> = {};
   const lap = (k: string, since: number) => (timings[k] = Math.round((Date.now() - since) / 100) / 10);
 
@@ -379,7 +385,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
   let prev: string[] | null = null;
   for (const ud of o.universeDates) {
     const pick = async (m: Market, topN: number) => {
-      const s = await daySnap(keys.krx, m, ud, src, 3);
+      const s = await daySnap(keys, m, ud, src, 3);
       if (!s.code.length) throw new Error(`${ud}은 ${m} 거래일이 아닙니다. 유니버스 기준일을 거래일로 지정하세요.`);
       const idx = s.code
         .map((c, i) => i)
@@ -420,7 +426,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
     const t1 = Date.now();
     const days = weekdays(lookStart, o.end);
     const jobs = days.flatMap((d) => (["KOSPI", "KOSDAQ"] as Market[]).map((m) => ({ d, m })));
-    const snaps = await mapLimit(jobs, o.krxParallel ?? 24, (j) => daySnap(keys.krx, j.m, j.d, src));
+    const snaps = await mapLimit(jobs, o.krxParallel ?? 24, (j) => daySnap(keys, j.m, j.d, src));
     // A day with one market filled and the other empty is a KRX hiccup, not a holiday: ask again.
     const filled = new Set(jobs.filter((_, i) => snaps[i].code.length).map((j) => j.d));
     const redo = jobs.map((j, i) => i).filter((i) => !snaps[i].code.length && filled.has(jobs[i].d));
@@ -537,6 +543,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
   for (const c of allCodes) stocks[c].sector = sec[c] ?? "?";
   timings.total = Math.round((Date.now() - t0) / 100) / 10;
   timings.dart_calls = dartCalls;
+  timings.fsc_days = srcCount.fsc;
   timings.marcap_days = srcCount.marcap;
   timings.krx_days = srcCount.krx;
   timings.holidays = srcCount.holiday;

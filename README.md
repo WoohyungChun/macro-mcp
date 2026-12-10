@@ -36,4 +36,4 @@ https://<your-project>.vercel.app/api/mcp?ecos_key=ECOS_KEY&fred_key=FRED_KEY&kr
 
 
 ## 백테스트 시세 출처
-`fund_backtest`는 기본으로 GitHub의 공개 데이터셋 [FinanceData/marcap](https://github.com/FinanceData/marcap)(연도별 전 종목 일별 시세·시가총액)을 내려받아 쓰고, marcap에 아직 없는 최근 날짜만 KRX API로 받습니다. `price_source`로 `marcap` 또는 `krx`만 쓰도록 바꿀 수 있습니다.
+`fund_backtest`는 커넥터 URL에 `fsc_key`(공공데이터포털 '금융위원회_주식시세정보' Encoding 인증키)가 있으면 2020-01-02 이후 시세를 그 API에서 하루 1번 호출로 받고, 아직 공개되지 않은 최근 날짜와 키가 없을 때만 KRX API를 씁니다. `price_source`로 `fsc` 또는 `krx`만 쓰도록 바꿀 수 있습니다.
