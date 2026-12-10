@@ -16,13 +16,13 @@ export function registerDartEventTools(server: McpServer) {
       description: [
         "Collects every KOSPI and KOSDAQ filing on DART for a date range (all disclosure types, market-wide, a few calls per day)",
         "and classifies each with the same rules the fund_backtest engine uses:",
-        "BLOCK (exclude; sell a holding at the next close): share exchange/transfer, tender offer, delisting or listing-eligibility review,",
-        "administrative issue designation, non-clean audit opinion, embezzlement/breach of trust, default/rehabilitation/business suspension,",
-        "trading halt (until a halt-lifted filing); RELEASE: halt lifted, administrative issue lifted;",
-        "SCORE (90 days): rights issue/CB/BW/EB/capital reduction -15, largest-shareholder change -10, unfaithful-disclosure designation -10,",
+        "BLOCK (exclude; sell a holding at the next close): tender offer by another party, delisting or listing-eligibility review,",
+        "administrative issue designation, non-clean audit opinion, default/rehabilitation/bankruptcy,",
+        "trading halt (5 days or until lifted); RELEASE: halt lifted, administrative issue lifted, review found not applicable;",
+        "SCORE (90 days): rights issue/CB/BW/EB/capital reduction -15, embezzlement -15, business suspension -10, self tender offer +5, largest-shareholder change -10, unfaithful-disclosure designation -10,",
         "lawsuit -5, treasury-share sale -5, merger/split -5, buyback/cancellation +5 (max +10), 5% holding report in the general form ±5",
         "by the change in stake (from DART's major-holding data), supply contract +5 at ≥10% of revenue / +10 at ≥30% (read from the filing), contract cancelled -10;",
-        "REF: preliminary earnings, insider trades, investment caution, everything else.",
+        "REF: share exchange/transfer, filings about customers or affiliates, overseas listings, preliminary earnings, insider trades, investment caution, everything else.",
         "Give codes (6-digit stock codes) to keep only your universe or holdings. Needs dart_key in the connector URL.",
       ].join(" "),
       inputSchema: {

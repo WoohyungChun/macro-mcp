@@ -20,7 +20,7 @@ export interface Rule {
 
 const PREFIX = /^\[[^\]]*\]/;
 
-export function classify(rawTitle: string): Rule {
+export function classify(rawTitle: string, filer?: string, corp?: string): Rule {
   const full = rawTitle.replace(/\s+/g, "");
   const prefix = PREFIX.exec(full)?.[0] ?? "";
   const corr = /정정|첨부추가/.test(prefix);
@@ -28,6 +28,9 @@ export function classify(rawTitle: string): Rule {
   const ref = (key: string, label: string): Rule => ({ kind: "ref", key, label });
 
   if (/종속회사의주요경영사항|자회사의주요경영사항/.test(t)) return ref("subsidiary", "자회사 공시");
+  // About someone else (a customer, subsidiary, affiliate) or about an overseas listing / a move between markets.
+  if (/거래처|매출처|채무자|종속회사|자회사|관계회사|계열회사/.test(t)) return ref("other_party", "거래처·계열사 관련");
+  if (/해외증권시장|해외상장|이전상장/.test(t)) return ref("listing_move", "해외상장·이전상장");
 
   // releases
   if (/매매거래정지해제/.test(t)) return { kind: "release", key: "halt", label: "거래정지 해제" };
@@ -36,18 +39,26 @@ export function classify(rawTitle: string): Rule {
     return { kind: "release", key: "delist", label: "실질심사 해당 없음·상장유지" };
 
   // blocks
-  if (/주식교환|주식이전|포괄적교환/.test(t)) return { kind: "block", key: "deal", label: "주식교환·이전", days: 180 };
-  if (/공개매수신고서/.test(t) && !corr) return { kind: "block", key: "deal", label: "공개매수", days: 180 };
+  // Share exchange: the filing cannot tell the parent from the company being absorbed, so it is reference only;
+  // a pinned price (volatility filter) and the delisting rule cover the absorbed side.
+  if (/주식교환|주식이전|포괄적교환/.test(t)) return ref("exchange", "주식교환·이전(참고)");
+  if (/공개매수신고서/.test(t) && !corr) {
+    const self = !!filer && !!corp && filer.replace(/\s|\(주\)|주식회사/g, "") === corp.replace(/\s|\(주\)|주식회사/g, "");
+    return self ? { kind: "score", key: "buyback", label: "자기주식 공개매수", pts: 5 } : { kind: "block", key: "deal", label: "공개매수", days: 180 };
+  }
   if (/상장폐지|상장적격성|실질심사|개선기간/.test(t) && /우려/.test(t)) return ref("delist_warn", "상장폐지 우려 안내");
   if (/상장폐지|상장적격성|실질심사|개선기간/.test(t) && !/취소|사유해소|미해당|해당되지|해당없음|비해당|대상제외|제외결정/.test(t))
     return { kind: "block", key: "delist", label: "상장폐지·실질심사", days: 365 };
   if (/관리종목지정/.test(t) && !/우려|해제/.test(t)) return { kind: "block", key: "admin", label: "관리종목 지정", days: 365 };
   if (/감사의견(거절|부적정|한정)|의견거절|부적정의견|한정의견|감사범위제한/.test(t))
     return { kind: "block", key: "audit", label: "감사의견 비적정", days: 365 };
-  if (/횡령|배임/.test(t) && !/해소|종결|무혐의/.test(t)) return { kind: "block", key: "fraud", label: "횡령·배임", days: 365 };
-  if (/부도발생|회생절차|파산신청|영업정지|해산사유|관리절차개시/.test(t))
-    return { kind: "block", key: "insolvency", label: "부도·회생·영업정지", days: 365 };
-  if (/매매거래정지/.test(t) && !/해제/.test(t)) return { kind: "block", key: "halt", label: "매매거래정지", days: 60 };
+  if (/부도발생|회생절차|파산신청|해산사유|관리절차개시/.test(t))
+    return { kind: "block", key: "insolvency", label: "부도·회생·파산", days: 365 };
+  // Short halts (overheating, pending disclosure) end without a "lifted" filing, so a halt blocks only briefly;
+  // long halts come with a delisting-review filing, which blocks on its own.
+  if (/매매거래정지/.test(t) && !/해제/.test(t)) return { kind: "block", key: "halt", label: "매매거래정지", days: 5 };
+  if (/횡령|배임/.test(t) && !/해소|종결|무혐의/.test(t)) return { kind: "score", key: "fraud", label: "횡령·배임", pts: -15 };
+  if (/영업정지/.test(t)) return { kind: "score", key: "suspension", label: "영업정지", pts: -10 };
 
   // scores
   if (/불성실공시법인지정/.test(t) && !/예고|취소/.test(t)) return { kind: "score", key: "unfaithful", label: "불성실공시법인", pts: -10 };
@@ -127,6 +138,7 @@ export interface RawFiling {
   corp_name: string;
   stock_code: string;
   report_nm: string;
+  flr_nm?: string;
 }
 export interface Classified extends RawFiling {
   rule: Rule;
@@ -239,7 +251,7 @@ export async function corpEvents(
   const rows: Classified[] = [];
   for (const r of lists.flat()) {
     st.listed++;
-    const rule = classify(String(r.report_nm ?? ""));
+    const rule = classify(String(r.report_nm ?? ""), r.flr_nm, r.corp_name);
     if (rule.kind === "ref") continue;
     rows.push({ ...r, rule });
   }
@@ -277,7 +289,7 @@ export async function marketEvents(
     if (codes && !codes.has(code)) continue;
     // Same as the fund universe: common stocks only, no SPACs, REITs or infrastructure funds.
     if (!codes && (!/^[0-9A-Z]{5}0$/.test(code) || /스팩|리츠|인프라/.test(String(r.corp_name ?? "")))) continue;
-    rows.push({ ...r, stock_code: code, rule: classify(String(r.report_nm ?? "")) });
+    rows.push({ ...r, stock_code: code, rule: classify(String(r.report_nm ?? ""), r.flr_nm, r.corp_name) });
   }
   await resolveDetails(key, rows, Date.now() + 120000, st);
   const out = withRef ? rows : rows.filter((r) => r.rule.kind !== "ref");
