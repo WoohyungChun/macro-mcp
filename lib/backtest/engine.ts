@@ -59,6 +59,9 @@ export interface EngineOptions {
   noStop?: boolean;
   noCorr?: boolean;
   noExtra?: boolean; // ignore 5% holding and supply-contract events
+  stopPct?: number | null; // per-name stop below the average cost (default 0.15); null = no per-name stop
+  navRule?: boolean; // NAV -10% from the peak halves every holding (default true)
+  rebalance?: "week" | "month" | "quarter"; // how often the portfolio is rebuilt (default week)
   capital?: number;
 }
 
@@ -427,6 +430,13 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
     return w;
   }
 
+  // ---- rule settings
+  const stopPct = opts.noStop ? null : opts.stopPct === undefined ? 0.15 : opts.stopPct;
+  const navRule = opts.noStop ? false : opts.navRule ?? true;
+  const freq = opts.rebalance ?? "week";
+  const periodKey = (d: string) =>
+    freq === "week" ? isoWeek(d) : freq === "month" ? d.slice(0, 6) : `${d.slice(0, 4)}Q${Math.floor((+d.slice(4, 6) - 1) / 3)}`;
+
   // ---- simulation
   let cash = capital;
   const pos = new Map<string, { shares: number; avg: number }>();
@@ -470,7 +480,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
 
   for (let i = startIdx; i <= endIdx; i++) {
     const d = dates[i];
-    const isRebal = (i > startIdx && isoWeek(dates[i - 1]) !== isoWeek(d)) || i === startIdx + 1;
+    const isRebal = (i > startIdx && periodKey(dates[i - 1]) !== periodKey(d)) || i === startIdx + 1;
     if (isRebal) {
       const j = i - 1;
       const pd = dates[j];
@@ -534,15 +544,15 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
       const blk = blockedBy(c, d);
       if (blk && blk.key !== "halt") trade(c, -p.shares, v, d, `공시 제외: ${blk.label}`);
     }
-    if (!opts.noStop) {
+    if (stopPct !== null) {
       for (const [c, p] of [...pos]) {
         const v = px[c]?.[i];
-        if (v !== null && v !== undefined && v <= p.avg * 0.85) trade(c, -p.shares, v, d, "손절 -15%");
+        if (v !== null && v !== undefined && v <= p.avg * (1 - stopPct)) trade(c, -p.shares, v, d, `손절 -${Math.round(stopPct * 100)}%`);
       }
     }
     let N = navAt(i);
     peak = Math.max(peak, N);
-    if (!opts.noStop && N <= 0.9 * peak && pos.size) {
+    if (navRule && N <= 0.9 * peak && pos.size) {
       for (const [c, p] of [...pos]) {
         const h = Math.floor(p.shares / 2);
         if (h) trade(c, -h, priceAt(c, i), d, "NAV -10% 절반축소");

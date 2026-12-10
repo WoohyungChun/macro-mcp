@@ -42,12 +42,13 @@ export function registerBacktestTools(server: McpServer) {
         kosdaq_n: z.number().int().min(0).max(300).default(150),
         variants: z.boolean().default(true).describe("Also rerun without stop rules / without the correlation filter"),
         krx_parallel: z.number().int().min(4).max(40).default(24).describe("Concurrent KRX requests (lower it if KRX starts refusing)"),
+        matrix: z.boolean().default(false).describe("Also run a grid: per-name stop -5/-10/-15/-20%/none × rebalance weekly/monthly/quarterly (NAV -10% rule kept), plus a no-stop-no-NAV-rule row"),
         event_budget_sec: z.number().int().min(10).max(200).default(100).describe("Seconds allowed for reading supply-contract filings; the rest stay unscored"),
         detail: z.enum(["summary", "full"]).default("full").describe("full adds daily NAV, all trades and weekly decisions as CSV"),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec }) => {
+    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix }) => {
       try {
         const keys = { krx: resolveKrxKey(), dart: resolveDartKey(), ecos: resolveEcosKey(), fred: resolveFredKey() };
         const { input, report } = await buildInput(keys, { start, end, universeDates: universe_dates, kospiN: kospi_n, kosdaqN: kosdaq_n, krxParallel: krx_parallel, eventBudgetMs: event_budget_sec * 1000 });
@@ -59,6 +60,30 @@ export function registerBacktestTools(server: McpServer) {
           runs.push(["상관필터 끔", runBacktest(input, { noCorr: true })]);
           runs.push(["둘 다 끔", runBacktest(input, { noStop: true, noCorr: true })]);
           runs.push(["5%·공급계약 공시 끔", runBacktest(input, { noExtra: true })]);
+        }
+        let grid: string[] = [];
+        if (matrix) {
+          const stops: [string, number | null][] = [["-5%", 0.05], ["-10%", 0.1], ["-15%", 0.15], ["-20%", 0.2], ["손절 없음", null]];
+          const freqs: [string, "week" | "month" | "quarter"][] = [["1주", "week"], ["1개월", "month"], ["3개월", "quarter"]];
+          const cell: Record<string, ReturnType<typeof stats> & { n: number; stops: number }> = {};
+          for (const [fl, f] of freqs) {
+            for (const [sl, sp] of stops) {
+              const r = runBacktest(input, { stopPct: sp, rebalance: f });
+              cell[`${fl}|${sl}`] = { ...stats(r.nav.map((x) => x.nav)), n: r.trades.length, stops: r.trades.filter((x) => x.reason.startsWith("손절")).length };
+            }
+            const r = runBacktest(input, { stopPct: null, navRule: false, rebalance: f });
+            cell[`${fl}|손절·NAV 없음`] = { ...stats(r.nav.map((x) => x.nav)), n: r.trades.length, stops: 0 };
+          }
+          const cols = [...stops.map(([l]) => l), "손절·NAV 없음"];
+          const tbl = (title: string, pick: (c: (typeof cell)[string]) => string | number) =>
+            `\n#### ${title}\n` + mdTable(["리밸런싱 \\ 종목 손절", ...cols], freqs.map(([fl]) => [fl, ...cols.map((cl) => pick(cell[`${fl}|${cl}`]))]));
+          grid = [
+            `\n### 손절 × 리밸런싱 매트릭스 (NAV -10% 절반축소 규칙은 '손절·NAV 없음' 열만 끔)`,
+            tbl("수익률 %", (c) => c.ret),
+            tbl("최대낙폭 MDD %", (c) => c.mdd),
+            tbl("샤프", (c) => c.sharpe),
+            tbl("거래 건수 (손절 건수)", (c) => `${c.n} (${c.stops})`),
+          ];
         }
         report.timings.engine = Math.round((Date.now() - t) / 100) / 10;
 
@@ -83,6 +108,7 @@ export function registerBacktestTools(server: McpServer) {
         const sells = base.trades.filter((x) => x.side === "매도").reduce((a, x) => a + x.amount, 0);
         const buys = base.trades.filter((x) => x.side === "매수").reduce((a, x) => a + x.amount, 0);
         const avgNav = nav.reduce((a, x) => a + x.nav, 0) / nav.length;
+        out.push(...grid);
         out.push(
           `평균 투자비중 ${((inv.reduce((a, b) => a + b, 0) / inv.length) * 100).toFixed(1)}% · 손절 ${base.trades.filter((x) => x.reason.startsWith("손절")).length}건 · 상장폐지 정리 ${base.trades.filter((x) => x.reason.startsWith("상장폐지")).length}건 · 공시 제외 매도 ${base.trades.filter((x) => x.reason.startsWith("공시 제외")).length}건 · NAV 규칙 ${new Set(base.trades.filter((x) => x.reason.startsWith("NAV")).map((x) => x.date)).size}회 · 회전율 ${(sells / avgNav).toFixed(1)}배 · 비용 ${won(buys * 0.001 + sells * 0.002)}원`
         );
