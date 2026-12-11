@@ -58,7 +58,7 @@ export interface EngineInput {
   dates: string[]; // trading days, ascending, including the lookback window
   px: Record<string, (number | null)[]>; // adjusted closes aligned with dates
   stocks: Record<string, StockInfo>;
-  universes: { from: string; codes: string[]; caps?: Record<string, number> }[]; // decision date >= from uses this list; caps = market cap on the universe date
+  universes: { from: string; codes: string[]; caps?: Record<string, number>; date?: string }[]; // decision date >= from uses this list; caps = market cap on the universe date
   financials: { fy: string; from: string; data: Record<string, Financials> }[];
   excluded: Record<string, string>; // code -> reason (holding company etc.), applied before scoring
   events: FilingEvent[];
@@ -82,6 +82,7 @@ export interface EngineOptions {
   prelimFin?: boolean; // apply preliminary earnings to trailing-12-month income before the periodic report
   prelimScore?: boolean; // score operating-profit momentum from preliminary earnings // correlation ≥0.85 filter (default), at most 2 names per sector, or both
   sector?: { mom?: boolean; trend?: boolean; caps?: boolean; source?: "dart" | "cluster"; momDays?: number; momFrac?: number; momPts?: number }; // source: DART industry code (default) or groups of stocks that move together (120-day residual-return correlation, rebuilt at every rebalance); also used for the 30% sector cap // sector signals: 3-month relative strength score, 60-day sector trend penalty, index-aware name/sector caps
+  value?: { metric: "per" | "pbr"; scope: "all" | "sector"; frac: number; pts: number; penaltyOnly?: boolean }; // valuation score: cheapest share +pts, most expensive share -pts (market cap now ÷ trailing net income or equity)
   capital?: number;
 }
 
@@ -105,6 +106,7 @@ export interface Pick {
   dd: number;
   event: number;
   sec?: number;
+  val?: number;
   total: number;
   w?: number;
 }
@@ -491,8 +493,42 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
     return hit;
   }
 
+  // ---- valuation score (market cap estimated from the universe-date cap × price change)
+  const valCache = new Map<number, Record<string, number>>();
+  function valueScores(j: number, dec: string, codes: string[]): Record<string, number> {
+    let hit = valCache.get(j);
+    if (hit) return hit;
+    const vo = opts.value!;
+    const u = [...input.universes].filter((x) => x.from <= dec).pop() ?? input.universes[0];
+    const f = [...input.financials].filter((x) => x.from <= dec).pop() ?? input.financials[0];
+    const fin = finAt(f, dec).data;
+    let ui = -1;
+    if (u.date) for (let i = 0; i < dates.length && dates[i] <= u.date; i++) ui = i;
+    const val: Record<string, number> = {};
+    for (const c of codes) {
+      const cap0 = u.caps?.[c], p0 = ui >= 0 ? px[c]?.[ui] : null, p1 = px[c]?.[j], fc = fin[c];
+      if (!cap0 || !p0 || !p1 || !fc) continue;
+      const cap = (cap0 * p1) / p0;
+      const den = vo.metric === "per" ? fc.ni : fc.equity;
+      if (den > 0) val[c] = cap / den;
+    }
+    const groups: Record<string, string[]> = {};
+    for (const c of Object.keys(val)) (groups[vo.scope === "sector" ? stocks[c]?.sector ?? "?" : "all"] ??= []).push(c);
+    hit = {};
+    for (const [g, cs] of Object.entries(groups)) {
+      if (g === "?" || cs.length < 4) continue;
+      cs.sort((a, b) => val[a] - val[b]);
+      const k = Math.max(1, Math.floor(cs.length * vo.frac));
+      if (!vo.penaltyOnly) for (const c of cs.slice(0, k)) hit[c] = vo.pts;
+      for (const c of cs.slice(-k)) hit[c] = -vo.pts;
+    }
+    valCache.set(j, hit);
+    return hit;
+  }
+
   function select(j: number, dec: string, noCorr: boolean) {
     const { scores } = qualityFor(dec);
+    const vs = opts.value ? valueScores(j, dec, Object.keys(scores)) : {};
     const cand: Pick[] = [];
     const blocked: [string, string][] = [];
     for (const [c, s] of Object.entries(scores)) {
@@ -518,7 +554,8 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
       const tr = dd > -0.15 ? 20 : dd > -0.3 ? 10 : 0;
       const ev = eventScore(c, dec).score;
       const sc = opts.sector?.mom || opts.sector?.trend ? sectorInfo(j, dec).score[secOf(c, j, dec)] ?? 0 : 0;
-      cand.push({ code: c, name: name(c), q: s.q, trend: tr, dd: r1(dd * 100), event: ev, ...(sc ? { sec: sc } : {}), total: r1(s.q + tr + ev + sc) });
+      const vv = vs[c] ?? 0;
+      cand.push({ code: c, name: name(c), q: s.q, trend: tr, dd: r1(dd * 100), event: ev, ...(sc ? { sec: sc } : {}), ...(vv ? { val: vv } : {}), total: r1(s.q + tr + ev + sc + vv) });
     }
     cand.sort((a, b) => b.total - a.total || b.q - a.q || (a.code < b.code ? -1 : 1));
     const pick: Pick[] = [];

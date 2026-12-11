@@ -407,7 +407,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
         hc++;
       }
     }
-    universes.push({ from: shiftDays(ud, 1), codes, caps });
+    universes.push({ from: shiftDays(ud, 1), codes, caps, date: ud });
     uniReport.push({
       date: ud,
       kospi: o.kospiN,
