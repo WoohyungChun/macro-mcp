@@ -4,6 +4,7 @@ import { optionalFscKey, resolveDartKey, resolveEcosKey, resolveFredKey, resolve
 import { errorResult, mdTable, textResult } from "@/lib/http";
 import { attribution, runBacktest, stats, type EngineResult } from "@/lib/backtest/engine";
 import { buildInput, sectorLabel } from "@/lib/backtest/data";
+import { scorecard, SCORE_ROWS } from "@/lib/backtest/metrics";
 import { runTrading } from "@/lib/backtest/trading";
 import { resetStoreStats, storeEnabled, storeFlush, storeForget, storeStats } from "@/lib/backtest/store";
 
@@ -50,6 +51,8 @@ export function registerBacktestTools(server: McpServer) {
         sector_score: z.boolean().default(true).describe("Base run adds the DART-industry sector momentum score (3 months, top/bottom quarter of sectors ±5) as the live fund does from January 2027; false = the earlier rules without it"),
         valuation_test: z.boolean().default(false).describe("Also compare valuation scores on top of the base run: PER (market cap ÷ trailing net income) or PBR rank among eligible stocks or within the DART industry; cheapest share +points, most expensive share -points"),
         exec_test: z.boolean().default(false).describe("Also compare execution prices: everything at the prior close (old, not tradable), rebalance at the open but stops at the same close, everything at the open (current default), rebalance sells at the prior close and buys at the open"),
+        scorecard: z.boolean().default(true).describe("Fund scorecard: return, volatility, Sharpe, Sortino, MDD, Calmar, longest underwater stretch, CVaR 5%, worst day/month, beta, Jensen alpha, tracking error, information ratio, monthly win rate, up/down capture, plus portfolio structure — for the fund, the earlier rules without the sector score, and KOSPI"),
+        daily_csv: z.boolean().default(false).describe("Also output daily values (fund, earlier rules, KOSPI) as CSV, for joining several runs"),
         earn_test: z.boolean().default(false).describe("Also compare earnings-quality rules: one quarter over 50/60% of the last 4 quarters' operating profit -5/-10, latest quarter's operating profit below both the previous quarter and the same quarter a year earlier -5/-10, growth = median of the last 4 quarters' year-on-year growth, and combinations"),
         fix_test: z.boolean().default(false).describe("Also compare: no re-entry for one rebalance after a stop or disclosure sale, the NAV -10% rule also halving the next rebalance's equity target, and both"),
         sector_mom_test: z.boolean().default(false).describe("Also test the DART-industry sector momentum score over lookback 1/3/6 months × top/bottom share 1/4 or 1/3 × points ±3/±5/±10 (the base run has no sector score)"),
@@ -63,7 +66,7 @@ export function registerBacktestTools(server: McpServer) {
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test, core_test, sector_test, sector_mom_test, sector_score, valuation_test, exec_test, fix_test, earn_test }) => {
+    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test, core_test, sector_test, sector_mom_test, sector_score, valuation_test, exec_test, fix_test, earn_test, scorecard: wantScore, daily_csv }) => {
       try {
         resetStoreStats();
         storeForget();
@@ -373,6 +376,53 @@ export function registerBacktestTools(server: McpServer) {
         const sells = base.trades.filter((x) => x.side === "매도").reduce((a, x) => a + x.amount, 0);
         const buys = base.trades.filter((x) => x.side === "매수").reduce((a, x) => a + x.amount, 0);
         const avgNav = nav.reduce((a, x) => a + x.nav, 0) / nav.length;
+        if (wantScore) {
+          const dts = nav.map((x) => x.date);
+          const ks = nav.map((x) => x.kospi);
+          const old = SEC ? runBacktest(input, { rebalance }) : null;
+          const cols: [string, ReturnType<typeof scorecard>][] = [["펀드 (현재 규칙)", scorecard(dts, nav.map((x) => x.nav), ks)]];
+          if (old) cols.push(["이전 규칙 (섹터 점수 없음)", scorecard(old.nav.map((x) => x.date), old.nav.map((x) => x.nav), old.nav.map((x) => x.kospi))]);
+          cols.push(["KOSPI", scorecard(dts, ks, ks)]);
+          const fmt = (v: unknown) => (typeof v === "number" ? (Number.isFinite(v) ? v : "-") : String(v));
+          const rows: (string | number)[][] = SCORE_ROWS.map(([k, label]) => [label, ...cols.map(([n, c]) => (n === "KOSPI" && ["beta", "corr", "alpha", "te", "ir", "winMonths", "upCapture", "downCapture"].includes(k) ? "-" : fmt(c[k])))]);
+          // portfolio structure (from the rebalance decisions)
+          const struct = (r: EngineResult) => {
+            const ds = r.decisions.filter((d) => d.picks.length);
+            const eff = ds.map((d) => {
+              const w = d.picks.map((p) => (p.w ?? 0) / 100);
+              const t = w.reduce((a, b) => a + b, 0);
+              return t > 0 ? 1 / w.reduce((a, x) => a + (x / t) ** 2, 0) : 0;
+            });
+            const mx = ds.map((d) => Math.max(...d.picks.map((p) => p.w ?? 0)));
+            const nv = r.nav.slice(1);
+            const eqw = nv.map((x) => 1 - x.cash / x.nav);
+            const sl = r.trades.filter((x) => x.side === "매도").reduce((a, x) => a + x.amount, 0);
+            const by = r.trades.filter((x) => x.side === "매수").reduce((a, x) => a + x.amount, 0);
+            const an = r.nav.reduce((a, x) => a + x.nav, 0) / r.nav.length;
+            const yrs = Math.max(1 / 12, r.nav.length / 250);
+            return {
+              eq: Math.round((eqw.reduce((a, b) => a + b, 0) / Math.max(1, eqw.length)) * 1000) / 10,
+              eff: Math.round((eff.reduce((a, b) => a + b, 0) / Math.max(1, eff.length)) * 10) / 10,
+              mx: Math.round((mx.reduce((a, b) => a + b, 0) / Math.max(1, mx.length)) * 10) / 10,
+              turn: Math.round((sl / an / yrs) * 10) / 10,
+              cost: Math.round(((by * 0.001 + sl * 0.002) / an / yrs) * 1000) / 10,
+            };
+          };
+          const sts = [struct(base), ...(old ? [struct(old)] : [])];
+          const pad = (vals: (string | number)[]) => [...vals, ...(old ? [] : []), "-"];
+          rows.push(["평균 주식 비중 %", ...pad(sts.map((x) => x.eq))]);
+          rows.push(["실효 종목 수 (1÷Σ비중²)", ...pad(sts.map((x) => x.eff))]);
+          rows.push(["평균 최대 종목 비중 %", ...pad(sts.map((x) => x.mx))]);
+          rows.push(["연 회전율 (배)", ...pad(sts.map((x) => x.turn))]);
+          rows.push(["연 매매비용 (NAV 대비 %)", ...pad(sts.map((x) => x.cost))]);
+          out.push(`\n### 펀드 평가표 (${nav[0].date}~${nav[nav.length - 1].date}, 무위험수익률 0 가정)`);
+          out.push(mdTable(["지표", ...cols.map(([n]) => n)], rows));
+          out.push(`상승·하락 포착률: KOSPI가 오른(내린) 달들의 펀드 평균 월수익 ÷ KOSPI 평균 월수익. 하락 포착률 100% 미만이면 하락장에서 덜 빠짐. 정보비율 = 연 초과수익 ÷ 추적오차.`);
+          if (daily_csv) {
+            const om = old ? new Map(old.nav.map((x) => [x.date, x.nav])) : null;
+            out.push(`\n\`\`\`csv\ndate,fund,${old ? "old," : ""}kospi\n${nav.map((x) => [x.date, Math.round(x.nav), ...(om ? [Math.round(om.get(x.date) ?? NaN)] : []), x.kospi].join(",")).join("\n")}\n\`\`\``);
+          }
+        }
         out.push(...xtest);
         out.push(...ftest);
         out.push(...etest);
