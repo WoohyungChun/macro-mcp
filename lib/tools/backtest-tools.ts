@@ -146,6 +146,7 @@ export function registerBacktestTools(server: McpServer) {
             ["리밸런싱 = 전일 종가 (기존)", "close"],
             ["리밸런싱 = 당일 시가", "open"],
             ["리밸런싱 + 손절·공시·NAV 매도 모두 시가", "openAll"],
+            ["리밸런싱 매도 = 전일 종가 · 매수 = 당일 시가", "split"],
           ] as const) {
             const r = ex === "close" ? base : runBacktest(input, { rebalance, sector: SEC, exec: ex });
             const st = stats(r.nav.map((x) => x.nav));
@@ -155,7 +156,7 @@ export function registerBacktestTools(server: McpServer) {
           xtest = [
             `\n### 체결 가격 비교 (리밸런싱 ${rebalance}, 손절 -15%${SEC ? ", 섹터 모멘텀 포함" : ""})`,
             mdTable(["체결 방식", "수익률 %", "MDD %", "변동성 %", "샤프", "거래"], rows),
-            `시가는 공공데이터포털(mkp)·KRX(TDD_OPNPRC)의 당일 시가를 분할·무상증자 조정. 손절·공시·NAV 규칙은 종가로 판단하고, '모두 시가'에서는 다음 거래일 시가에 매도. ${fills}`,
+            `시가는 공공데이터포털(mkp)·KRX(TDD_OPNPRC)의 당일 시가를 분할·무상증자 조정. 손절·공시·NAV 규칙은 종가로 판단하고, '모두 시가'에서는 다음 거래일 시가에 매도. '매도 종가·매수 시가'는 전일 종가 기준으로 비중을 정해 매도는 그 종가, 매수는 리밸런싱일 시가에 체결(손절·공시·NAV 매도는 기존처럼 종가). ${fills}`,
           ];
         }
         let vtest: string[] = [];

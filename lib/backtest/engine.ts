@@ -84,7 +84,7 @@ export interface EngineOptions {
   prelimScore?: boolean; // score operating-profit momentum from preliminary earnings // correlation ≥0.85 filter (default), at most 2 names per sector, or both
   sector?: { mom?: boolean; trend?: boolean; caps?: boolean; source?: "dart" | "cluster"; momDays?: number; momFrac?: number; momPts?: number }; // source: DART industry code (default) or groups of stocks that move together (120-day residual-return correlation, rebuilt at every rebalance); also used for the 30% sector cap // sector signals: 3-month relative strength score, 60-day sector trend penalty, index-aware name/sector caps
   value?: { metric: "per" | "pbr"; scope: "all" | "sector"; frac: number; pts: number; penaltyOnly?: boolean }; // valuation score: cheapest share +pts, most expensive share -pts (market cap now ÷ trailing net income or equity)
-  exec?: "close" | "open" | "openAll"; // close (default): rebalance at the prior close; open: rebalance at the rebalance day's open; openAll: also stops, disclosure exits and the NAV rule sell at the next day's open
+  exec?: "close" | "open" | "openAll" | "split"; // split: rebalance sells at the prior close, buys at the rebalance day's open; // close (default): rebalance at the prior close; open: rebalance at the rebalance day's open; openAll: also stops, disclosure exits and the NAV rule sell at the next day's open
   capital?: number;
 }
 
@@ -715,7 +715,9 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
       const { exp, sig } = macro(d, j);
       const { pick, cand, skipped, blocked, eligible } = select(j, d, !!opts.noCorr);
       const w = weights(pick, j, exp);
-      const atOpen = execMode !== "close";
+      const atOpen = execMode === "open" || execMode === "openAll";
+      const split = execMode === "split";
+      // split: weights and NAV from the prior close (decision time); sells fill there, buys at today's open
       const px0 = (c: string) => (atOpen ? openAt(c, i) : priceAt(c, j));
       let NAV = cash;
       for (const [c, p] of pos) NAV += p.shares * px0(c);
@@ -729,7 +731,8 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
         const tw = w[c] ?? 0;
         const cw = cur[c] ?? 0;
         if (Math.abs(tw - cw) < 0.02 && !(tw === 0 && cw > 0)) continue;
-        const p = px0(c);
+        const buying = tw > cw && tw > 0;
+        const p = split && buying ? openAt(c, i) : px0(c);
         if (!(p > 0)) continue;
         let sh: number;
         let why: string;
@@ -742,7 +745,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
           why = cw === 0 ? "신규편입" : sh > 0 ? "비중확대" : "비중축소";
         }
         if (sh) {
-          trade(c, sh, p, atOpen ? d : pd, why);
+          trade(c, sh, p, atOpen || (split && sh > 0) ? d : pd, why);
           acts.push(`${name(c)} ${why}`);
         }
       }
