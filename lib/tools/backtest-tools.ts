@@ -203,11 +203,12 @@ export function registerBacktestTools(server: McpServer) {
             const r = eq ? runBacktest(input, { rebalance, sector: SEC, earnQ: eq }) : base;
             const st = stats(r.nav.map((x) => x.nav));
             const hits = eq ? r.decisions.reduce((a, d) => a + d.picks.filter((p) => p.eq).length, 0) : 0;
-            rows.push([label, st.ret, st.mdd, st.vol, st.sharpe, r.trades.length, hits]);
+            const sc = scorecard(r.nav.map((x) => x.date), r.nav.map((x) => x.nav), r.nav.map((x) => x.kospi));
+            rows.push([label, st.ret, st.mdd, st.vol, st.sharpe, sc.sortino, sc.calmar, sc.underwater, sc.cvar5, sc.alpha, sc.ir, sc.winMonths, sc.upCapture, sc.downCapture, r.trades.length, hits]);
           }
           etest = [
             `\n### 이익의 질 규칙 비교 (리밸런싱 ${rebalance}, 모두 시가 체결${SEC ? ", 섹터 모멘텀 포함" : ""})`,
-            mdTable(["설정", "수익률 %", "MDD %", "변동성 %", "샤프", "거래", "감점 받고도 편입된 횟수"], rows),
+            mdTable(["설정", "수익률 %", "MDD %", "변동성 %", "샤프", "소르티노", "칼마", "수중(일)", "CVaR5 %", "알파 %", "정보비율", "월승률 %", "상승포착 %", "하락포착 %", "거래", "감점 편입"], rows),
             `분기 영업이익은 정기보고서 누적값의 차이(공시 기한 다음 날부터 사용). A: 최근 4분기 영업이익 합이 양수이고 한 분기가 그 합의 기준 비율을 넘으면 감점. B: 최근 분기 영업이익이 직전 분기와 전년 같은 분기보다 모두 작으면 감점. C: 퀄리티의 매출·영업이익 성장률을 누적 대비 대신 최근 4분기 각각의 전년 같은 분기 대비 성장률 중간값으로.`,
           ];
         }
