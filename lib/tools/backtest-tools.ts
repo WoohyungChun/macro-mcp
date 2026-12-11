@@ -45,6 +45,7 @@ export function registerBacktestTools(server: McpServer) {
         krx_parallel: z.number().int().min(4).max(40).default(24).describe("Concurrent KRX requests (lower it if KRX starts refusing)"),
         price_source: z.enum(["auto", "fsc", "krx", "marcap"]).default("auto").describe("Daily prices: auto = 공공데이터포털 금융위원회_주식시세정보 (fsc_key in the connector URL; data from 2020-01-02) with KRX for days not yet published, or KRX only when there is no fsc_key; fsc / krx = that source only; marcap = the old GitHub dataset"),
         rebalance: z.enum(["week", "month", "quarter"]).default("month").describe("Rebalance frequency of the base run (the live fund uses month)"),
+        core_test: z.boolean().default(false).describe("Also compare core-satellite: a share of the fund (0/30/50/70%) held in a KOSPI index fund (proxy: KOSPI price index, no dividends, 0.05% cost on rebalanced amount), the rest in the quality fund, sleeves reset to target on the first trading day of each month"),
         prelim_test: z.boolean().default(false).describe("Also read preliminary earnings filings (영업(잠정)실적) and compare: off / faster TTM financials / operating-profit momentum score / both. Takes longer: give event_budget_sec 150-180"),
         weighting_test: z.boolean().default(false).describe("Also compare weighting (inverse volatility / equal / score) × diversification (correlation filter / max 2 names per sector / both), using the base run's rebalance and the -15% stop"),
         trading: z.boolean().default(false).describe("Also compare daily signal trading: technical only / + disclosures / + macro / + quality top 60 (stop -15%, 10 slots, equal weight)"),
@@ -54,7 +55,7 @@ export function registerBacktestTools(server: McpServer) {
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test }) => {
+    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test, core_test }) => {
       try {
         const keys = { krx: resolveKrxKey(), dart: resolveDartKey(), ecos: resolveEcosKey(), fred: resolveFredKey(), fsc: optionalFscKey() };
         const { input, report } = await buildInput(keys, { start, end, universeDates: universe_dates, kospiN: kospi_n, kosdaqN: kosdaq_n, krxParallel: krx_parallel, eventBudgetMs: event_budget_sec * 1000, priceSource: price_source, prelim: prelim_test });
@@ -128,6 +129,35 @@ export function registerBacktestTools(server: McpServer) {
             mdTable(["비중", "분산", "수익률 %", "MDD %", "변동성 %", "샤프", "거래", "평균 편입 종목 수"], rows),
           ];
         }
+        let ctest: string[] = [];
+        if (core_test) {
+          const rows: (string | number)[][] = [];
+          const navs = base.nav;
+          for (const cw of [0, 0.3, 0.5, 0.7, 1]) {
+            const blended = blendCore(navs, cw);
+            const st = stats(blended);
+            // monthly hit rate vs KOSPI
+            let win = 0, months = 0, prevM = "", a0 = blended[0], k0 = navs[0].kospi;
+            for (let i = 1; i < navs.length; i++) {
+              const m = navs[i].date.slice(0, 6);
+              const endOfMonth = i === navs.length - 1 || navs[i + 1].date.slice(0, 6) !== m;
+              if (endOfMonth) {
+                months++;
+                if (blended[i] / a0 - navs[i].kospi / k0 > 0) win++;
+                a0 = blended[i]; k0 = navs[i].kospi;
+              }
+              prevM = m;
+            }
+            void prevM;
+            const ex = Math.round((st.ret - stats(navs.map((x) => x.kospi)).ret) * 10) / 10;
+            rows.push([cw === 0 ? "0% (현재: 퀄리티 100%)" : cw === 1 ? "100% (지수만)" : `${cw * 100}%`, st.ret, ex, st.mdd, st.vol, st.sharpe, `${win}/${months}`]);
+          }
+          ctest = [
+            `\n### 코어-위성 비교 (코어 = KOSPI 지수 추종, 위성 = 펀드 1호 규칙 그대로, 매월 첫 거래일에 목표 비중으로 재조정)`,
+            mdTable(["코어 비중", "수익률 %", "KOSPI 대비 %p", "MDD %", "변동성 %", "샤프", "KOSPI 이긴 달"], rows),
+            `코어는 KOSPI 가격지수로 근사(배당 미포함이라 실제 ETF보다 연 1.5~2%p 낮게 잡힘), 재조정 금액에 0.05% 비용. 위성의 매크로 노출 조절(90/75/55%)과 손절은 위성 몫에만 적용.`,
+          ];
+        }
         let trade: string[] = [];
         if (trading) {
           const rows: (string | number)[][] = [];
@@ -179,6 +209,7 @@ export function registerBacktestTools(server: McpServer) {
         const sells = base.trades.filter((x) => x.side === "매도").reduce((a, x) => a + x.amount, 0);
         const buys = base.trades.filter((x) => x.side === "매수").reduce((a, x) => a + x.amount, 0);
         const avgNav = nav.reduce((a, x) => a + x.nav, 0) / nav.length;
+        out.push(...ctest);
         out.push(...ptest);
         out.push(...wtest);
         out.push(...trade);
@@ -261,4 +292,28 @@ export function registerBacktestTools(server: McpServer) {
       }
     }
   );
+}
+
+// Core-satellite: core follows the KOSPI index, satellite follows the fund NAV; reset to target weights on each month's first trading day.
+function blendCore(navs: { date: string; nav: number; kospi: number }[], cw: number): number[] {
+  let lastK = navs.find((x) => Number.isFinite(x.kospi))?.kospi ?? 1;
+  const k = navs.map((x) => (Number.isFinite(x.kospi) ? (lastK = x.kospi) : lastK));
+  const out: number[] = [];
+  let core = navs[0].nav * cw, sat = navs[0].nav * (1 - cw);
+  out.push(core + sat);
+  for (let i = 1; i < navs.length; i++) {
+    const kr = k[i] / k[i - 1];
+    const sr = navs[i].nav / navs[i - 1].nav;
+    core *= Number.isFinite(kr) ? kr : 1;
+    sat *= Number.isFinite(sr) ? sr : 1;
+    const total = core + sat;
+    if (navs[i].date.slice(0, 6) !== navs[i - 1].date.slice(0, 6) && cw > 0 && cw < 1) {
+      const target = total * cw;
+      const cost = Math.abs(core - target) * 0.0005;
+      core = target - cost * cw;
+      sat = total - target - cost * (1 - cw);
+    }
+    out.push(core + sat);
+  }
+  return out;
 }
