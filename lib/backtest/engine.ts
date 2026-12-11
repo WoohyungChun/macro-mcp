@@ -58,7 +58,7 @@ export interface EngineInput {
   dates: string[]; // trading days, ascending, including the lookback window
   px: Record<string, (number | null)[]>; // adjusted closes aligned with dates
   stocks: Record<string, StockInfo>;
-  universes: { from: string; codes: string[] }[]; // decision date >= from uses this list
+  universes: { from: string; codes: string[]; caps?: Record<string, number> }[]; // decision date >= from uses this list; caps = market cap on the universe date
   financials: { fy: string; from: string; data: Record<string, Financials> }[];
   excluded: Record<string, string>; // code -> reason (holding company etc.), applied before scoring
   events: FilingEvent[];
@@ -81,6 +81,7 @@ export interface EngineOptions {
   diversify?: "corr" | "sector2" | "both";
   prelimFin?: boolean; // apply preliminary earnings to trailing-12-month income before the periodic report
   prelimScore?: boolean; // score operating-profit momentum from preliminary earnings // correlation ≥0.85 filter (default), at most 2 names per sector, or both
+  sector?: { mom?: boolean; trend?: boolean; caps?: boolean; source?: "dart" | "cluster" }; // source: DART industry code (default) or groups of stocks that move together (120-day residual-return correlation, rebuilt at every rebalance); also used for the 30% sector cap // sector signals: 3-month relative strength score, 60-day sector trend penalty, index-aware name/sector caps
   capital?: number;
 }
 
@@ -103,6 +104,7 @@ export interface Pick {
   trend: number;
   dd: number;
   event: number;
+  sec?: number;
   total: number;
   w?: number;
 }
@@ -118,6 +120,7 @@ export interface Decision {
   blocked: [string, string][]; // [name, reason] left out before ranking (deal pending, price pinned)
   actions: string[];
   eligible: number;
+  sectors?: { top: string[]; bottom: string[]; down: string[]; groups?: string[] };
 }
 
 export interface NavPoint {
@@ -417,6 +420,75 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
     return { exp: n <= 1 ? 0.9 : n === 2 ? 0.75 : 0.55, sig };
   }
 
+  // ---- sectors: DART industry code, or clusters of stocks that move together
+  const useCluster = opts.sector?.source === "cluster";
+  const clusterAt = (j: number, dec: string) => clusterSectors(input, j, dec);
+  const secOf = (c: string, j: number, dec: string) => (useCluster ? clusterAt(j, dec).of[c] ?? `C:${name(c)}` : stocks[c]?.sector ?? "?");
+
+  // ---- sector signals, built from the universe's own prices (cap-weighted by market cap on the universe date)
+  const secCache = new Map<number, { score: Record<string, number>; nameCap: Record<string, number>; secCap: Record<string, number>; top: string[]; bottom: string[]; down: string[] }>();
+  function sectorInfo(j: number, dec: string) {
+    let hit = secCache.get(j);
+    if (hit) return hit;
+    const u = [...input.universes].filter((x) => x.from <= dec).pop() ?? input.universes[0];
+    const caps = u.caps ?? {};
+    const L = 63, S = 5, T = 60;
+    const members: Record<string, string[]> = {};
+    let capTot = 0;
+    for (const c of u.codes) {
+      const cp = caps[c];
+      if (!cp) continue;
+      capTot += cp;
+      const sec = secOf(c, j, dec);
+      if (sec === "?") continue;
+      (members[sec] ??= []).push(c);
+    }
+    const ok = (c: string, i: number) => i >= 0 && px[c]?.[i] !== null && px[c]?.[i] !== undefined;
+    const mom: Record<string, number> = {};
+    const down: string[] = [];
+    const secW: Record<string, number> = {};
+    for (const [sec, cs] of Object.entries(members)) {
+      secW[sec] = cs.reduce((a, c) => a + caps[c], 0) / (capTot || 1);
+      const live = cs.filter((c) => ok(c, j) && ok(c, j - L) && ok(c, j - S) && ok(c, j - T));
+      if (live.length < 3) continue;
+      const cw = live.reduce((a, c) => a + caps[c], 0);
+      mom[sec] = live.reduce((a, c) => a + caps[c] * (px[c]![j - S]! / px[c]![j - L]!), 0) / cw - 1;
+      // sector index over the last 60 days (buy-and-hold, cap-weighted), compared with its own 60-day average
+      let sum = 0, n = 0, last = 0;
+      for (let t = j - T + 1; t <= j; t++) {
+        let v = 0, ww = 0;
+        for (const c of live) {
+          const pt = px[c]?.[t];
+          if (pt === null || pt === undefined) continue;
+          v += caps[c] * (pt / px[c]![j - T]!);
+          ww += caps[c];
+        }
+        if (!ww) continue;
+        last = v / ww;
+        sum += last;
+        n++;
+      }
+      if (n && last < sum / n) down.push(sec);
+    }
+    const ranked = Object.keys(mom).sort((a, b) => mom[b] - mom[a]);
+    const q = Math.max(1, Math.floor(ranked.length / 4));
+    const top = ranked.slice(0, q), bottom = ranked.slice(-q);
+    const score: Record<string, number> = {};
+    for (const sec of Object.keys(members)) {
+      let v = 0;
+      if (opts.sector?.mom) v += top.includes(sec) ? 5 : bottom.includes(sec) ? -5 : 0;
+      if (opts.sector?.trend && down.includes(sec)) v -= 10;
+      score[sec] = v;
+    }
+    const nameCap: Record<string, number> = {};
+    for (const c of u.codes) if (caps[c]) nameCap[c] = Math.max(0.2, 0.8 * (caps[c] / (capTot || 1)));
+    const secCap: Record<string, number> = {};
+    for (const sec of Object.keys(secW)) secCap[sec] = Math.max(0.3, 0.8 * secW[sec]);
+    hit = { score, nameCap, secCap, top, bottom, down };
+    secCache.set(j, hit);
+    return hit;
+  }
+
   function select(j: number, dec: string, noCorr: boolean) {
     const { scores } = qualityFor(dec);
     const cand: Pick[] = [];
@@ -443,7 +515,8 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
       const dd = p[p.length - 1] / Math.max(...p) - 1;
       const tr = dd > -0.15 ? 20 : dd > -0.3 ? 10 : 0;
       const ev = eventScore(c, dec).score;
-      cand.push({ code: c, name: name(c), q: s.q, trend: tr, dd: r1(dd * 100), event: ev, total: r1(s.q + tr + ev) });
+      const sc = opts.sector?.mom || opts.sector?.trend ? sectorInfo(j, dec).score[secOf(c, j, dec)] ?? 0 : 0;
+      cand.push({ code: c, name: name(c), q: s.q, trend: tr, dd: r1(dd * 100), event: ev, ...(sc ? { sec: sc } : {}), total: r1(s.q + tr + ev + sc) });
     }
     cand.sort((a, b) => b.total - a.total || b.q - a.q || (a.code < b.code ? -1 : 1));
     const pick: Pick[] = [];
@@ -452,8 +525,8 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
       if (x.total < 45 || pick.length >= 10) break;
       const div = opts.diversify ?? "corr";
       if (div !== "corr") {
-        const sec = stocks[x.code]?.sector ?? "?";
-        const same = pick.filter((p) => (stocks[p.code]?.sector ?? "?") === sec);
+        const sec = secOf(x.code, j, dec);
+        const same = pick.filter((p) => secOf(p.code, j, dec) === sec);
         if (same.length >= 2) {
           skipped.push([x.name, `${same.map((p) => p.name).join("·")} (같은 업종 2종목)`]);
           continue;
@@ -474,6 +547,9 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
 
   function weights(pick: Pick[], j: number, exp: number): Record<string, number> {
     if (!pick.length) return {};
+    const si = opts.sector?.caps ? sectorInfo(j, dates[j]) : null;
+    const nCap = (c: string) => (si ? si.nameCap[c] ?? 0.2 : 0.2);
+    const sCap = (sec: string) => (si ? si.secCap[sec] ?? 0.3 : 0.3);
     const inv: Record<string, number> = {};
     const scheme = opts.weighting ?? "invvol";
     for (const p of pick) {
@@ -491,17 +567,17 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
     for (let it = 0; it < 50; it++) {
       let changed = false;
       for (const c of Object.keys(w)) {
-        if (w[c] > 0.2 + 1e-12) {
-          w[c] = 0.2;
+        if (w[c] > nCap(c) + 1e-12) {
+          w[c] = nCap(c);
           changed = true;
         }
       }
       const secs: Record<string, string[]> = {};
-      for (const c of Object.keys(w)) (secs[stocks[c]?.sector ?? "?"] ??= []).push(c);
-      for (const cs of Object.values(secs)) {
+      for (const c of Object.keys(w)) (secs[secOf(c, j, dates[j])] ??= []).push(c);
+      for (const [sec, cs] of Object.entries(secs)) {
         const t = cs.reduce((a, c) => a + w[c], 0);
-        if (t > 0.3 + 1e-12) {
-          for (const c of cs) w[c] *= 0.3 / t;
+        if (t > sCap(sec) + 1e-12) {
+          for (const c of cs) w[c] *= sCap(sec) / t;
           changed = true;
         }
       }
@@ -606,6 +682,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
         blocked,
         actions: acts,
         eligible,
+        ...(opts.sector ? { sectors: { ...(({ top, bottom, down }) => ({ top, bottom, down }))(sectorInfo(j, d)), ...(useCluster ? { groups: clusterAt(j, d).groups } : {}) } } : {}),
       });
     }
     // Delisted while held: its prices end for good. Settle at the last traded price.
@@ -689,4 +766,111 @@ export function attribution(res: EngineResult, input: EngineInput): { name: stri
   return Object.keys(flow)
     .map((c) => ({ name: input.stocks[c]?.name ?? c, pnl: Math.round(flow[c] + hold[c] * lastPrice(c)) }))
     .sort((a, b) => b.pnl - a.pnl);
+}
+
+// Groups of stocks that move together: daily returns over 120 days minus the universe's cap-weighted return,
+// correlated pairwise, then merged by average linkage while the average correlation between two groups is at least 0.3.
+// Uses only prices up to day j. Cached per input so every variant of one run shares the work.
+const clusterCache = new WeakMap<EngineInput, Map<number, { of: Record<string, string>; groups: string[] }>>();
+export function clusterSectors(input: EngineInput, j: number, dec: string): { of: Record<string, string>; groups: string[] } {
+  let m = clusterCache.get(input);
+  if (!m) clusterCache.set(input, (m = new Map()));
+  const hit = m.get(j);
+  if (hit) return hit;
+  const u = [...input.universes].filter((x) => x.from <= dec).pop() ?? input.universes[0];
+  const caps = u.caps ?? {};
+  const W = 120, MIN = 100, TH = 0.3;
+  const t0 = Math.max(1, j - W + 1);
+  const codes: string[] = [];
+  const R: number[][] = [];
+  for (const c of u.codes) {
+    const p = input.px[c];
+    if (!p) continue;
+    const r: number[] = [];
+    let n = 0;
+    for (let t = t0; t <= j; t++) {
+      const a = p[t - 1], b = p[t];
+      if (a && b) {
+        r.push(b / a - 1);
+        n++;
+      } else r.push(NaN);
+    }
+    if (n >= Math.min(MIN, (j - t0 + 1) * 0.8)) {
+      codes.push(c);
+      R.push(r);
+    }
+  }
+  const T = j - t0 + 1;
+  // market = cap-weighted mean return of the stocks above
+  const mkt: number[] = [];
+  for (let t = 0; t < T; t++) {
+    let v = 0, w = 0;
+    for (let i = 0; i < codes.length; i++) {
+      const x = R[i][t];
+      if (!Number.isFinite(x)) continue;
+      const cw = caps[codes[i]] ?? 1;
+      v += cw * x;
+      w += cw;
+    }
+    mkt.push(w ? v / w : 0);
+  }
+  // standardized residuals (missing days = 0 after standardizing)
+  const Z = R.map((r) => {
+    const e = r.map((x, t) => (Number.isFinite(x) ? x - mkt[t] : NaN));
+    const ok = e.filter(Number.isFinite);
+    const mu = ok.reduce((a, b) => a + b, 0) / (ok.length || 1);
+    const sd = Math.sqrt(ok.reduce((a, b) => a + (b - mu) ** 2, 0) / Math.max(1, ok.length - 1)) || 1;
+    return e.map((x) => (Number.isFinite(x) ? (x - mu) / sd : 0));
+  });
+  const n = codes.length;
+  const C: Float64Array[] = Array.from({ length: n }, () => new Float64Array(n));
+  for (let a = 0; a < n; a++)
+    for (let b = a + 1; b < n; b++) {
+      let s = 0;
+      const za = Z[a], zb = Z[b];
+      for (let t = 0; t < T; t++) s += za[t] * zb[t];
+      C[a][b] = C[b][a] = s / Math.max(1, T - 1);
+    }
+  // average linkage on a similarity matrix (Lance-Williams update)
+  const size = new Array(n).fill(1);
+  const alive = new Array(n).fill(true);
+  const member: number[][] = codes.map((_, i) => [i]);
+  for (;;) {
+    let best = TH, ba = -1, bb = -1;
+    for (let a = 0; a < n; a++) {
+      if (!alive[a]) continue;
+      const row = C[a];
+      for (let b = a + 1; b < n; b++) if (alive[b] && row[b] > best) {
+        best = row[b];
+        ba = a;
+        bb = b;
+      }
+    }
+    if (ba < 0) break;
+    for (let k = 0; k < n; k++) {
+      if (!alive[k] || k === ba || k === bb) continue;
+      const v = (C[ba][k] * size[ba] + C[bb][k] * size[bb]) / (size[ba] + size[bb]);
+      C[ba][k] = C[k][ba] = v;
+    }
+    size[ba] += size[bb];
+    member[ba].push(...member[bb]);
+    alive[bb] = false;
+  }
+  const nm = (c: string) => input.stocks[c]?.name ?? c;
+  const of: Record<string, string> = {};
+  const groups: { label: string; cap: number; names: string[] }[] = [];
+  for (let a = 0; a < n; a++) {
+    if (!alive[a]) continue;
+    const cs = member[a].map((i) => codes[i]).sort((x, y) => (caps[y] ?? 0) - (caps[x] ?? 0));
+    const label = `C:${nm(cs[0])}${cs.length > 1 ? " 군" : ""}`;
+    for (const c of cs) of[c] = label;
+    if (cs.length >= 3) groups.push({ label, cap: cs.reduce((x, c) => x + (caps[c] ?? 0), 0), names: cs.map(nm) });
+  }
+  groups.sort((a, b) => b.cap - a.cap);
+  const res = {
+    of,
+    groups: groups.slice(0, 12).map((g) => `${g.label.slice(2)}(${g.names.length}): ${g.names.slice(0, 8).join("·")}${g.names.length > 8 ? " …" : ""}`),
+  };
+  m.set(j, res);
+  return res;
 }

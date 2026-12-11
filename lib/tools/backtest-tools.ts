@@ -5,6 +5,7 @@ import { errorResult, mdTable, textResult } from "@/lib/http";
 import { attribution, runBacktest, stats, type EngineResult } from "@/lib/backtest/engine";
 import { buildInput, sectorLabel } from "@/lib/backtest/data";
 import { runTrading } from "@/lib/backtest/trading";
+import { resetStoreStats, storeEnabled, storeFlush, storeForget, storeStats } from "@/lib/backtest/store";
 
 const ymd = z.string().regex(/^\d{8}$/);
 const csv = (v: unknown) => {
@@ -45,6 +46,7 @@ export function registerBacktestTools(server: McpServer) {
         krx_parallel: z.number().int().min(4).max(40).default(24).describe("Concurrent KRX requests (lower it if KRX starts refusing)"),
         price_source: z.enum(["auto", "fsc", "krx", "marcap"]).default("auto").describe("Daily prices: auto = 공공데이터포털 금융위원회_주식시세정보 (fsc_key in the connector URL; data from 2020-01-02) with KRX for days not yet published, or KRX only when there is no fsc_key; fsc / krx = that source only; marcap = the old GitHub dataset"),
         rebalance: z.enum(["week", "month", "quarter"]).default("month").describe("Rebalance frequency of the base run (the live fund uses month)"),
+        sector_test: z.boolean().default(false).describe("Also compare sector definitions (DART industry code vs clusters of stocks that move together) and sector signals: sector 3-month relative strength score (top quarter of sectors +5, bottom quarter -5), sector below its 60-day average -10, and index-aware caps (name cap max(20%, 0.8 × its universe cap weight), sector cap max(30%, 0.8 × sector weight)), alone and combined"),
         core_test: z.boolean().default(false).describe("Also compare core-satellite: a share of the fund (0/30/50/70%) held in a KOSPI index fund (proxy: KOSPI price index, no dividends, 0.05% cost on rebalanced amount), the rest in the quality fund, sleeves reset to target on the first trading day of each month"),
         prelim_test: z.boolean().default(false).describe("Also read preliminary earnings filings (영업(잠정)실적) and compare: off / faster TTM financials / operating-profit momentum score / both. Takes longer: give event_budget_sec 150-180"),
         weighting_test: z.boolean().default(false).describe("Also compare weighting (inverse volatility / equal / score) × diversification (correlation filter / max 2 names per sector / both), using the base run's rebalance and the -15% stop"),
@@ -55,8 +57,10 @@ export function registerBacktestTools(server: McpServer) {
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test, core_test }) => {
+    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test, core_test, sector_test }) => {
       try {
+        resetStoreStats();
+        storeForget();
         const keys = { krx: resolveKrxKey(), dart: resolveDartKey(), ecos: resolveEcosKey(), fred: resolveFredKey(), fsc: optionalFscKey() };
         const { input, report } = await buildInput(keys, { start, end, universeDates: universe_dates, kospiN: kospi_n, kosdaqN: kosdaq_n, krxParallel: krx_parallel, eventBudgetMs: event_budget_sec * 1000, priceSource: price_source, prelim: prelim_test });
         const t = Date.now();
@@ -129,6 +133,44 @@ export function registerBacktestTools(server: McpServer) {
             mdTable(["비중", "분산", "수익률 %", "MDD %", "변동성 %", "샤프", "거래", "평균 편입 종목 수"], rows),
           ];
         }
+        let stest: string[] = [];
+        if (sector_test) {
+          const rows: (string | number)[][] = [];
+          type Sec = NonNullable<Parameters<typeof runBacktest>[1]>["sector"];
+          const vs: [string, string, Sec][] = [["-", "현재 (섹터 신호 없음)", undefined]];
+          for (const [srcLabel, source] of [["DART 업종", "dart"], ["주가 군집", "cluster"]] as const) {
+            vs.push([srcLabel, "업종 정의만 교체 (30% 한도·분산에 사용)", { source }]);
+            vs.push([srcLabel, "섹터 모멘텀 점수", { source, mom: true }]);
+            vs.push([srcLabel, "섹터 추세 감점", { source, trend: true }]);
+            vs.push([srcLabel, "지수 비중 반영 한도", { source, caps: true }]);
+            vs.push([srcLabel, "모멘텀 + 한도", { source, mom: true, caps: true }]);
+            vs.push([srcLabel, "셋 다", { source, mom: true, trend: true, caps: true }]);
+          }
+          let lastDart: EngineResult["decisions"][number]["sectors"] | undefined;
+          let lastClu: EngineResult["decisions"][number]["sectors"] | undefined;
+          for (const [srcLabel, label, sec] of vs) {
+            const r = sec ? runBacktest(input, { rebalance, sector: sec }) : base;
+            const st = stats(r.nav.map((x) => x.nav));
+            const semi = r.decisions.length
+              ? Math.round((r.decisions.reduce((a, d) => a + d.picks.filter((p) => p.code === "005930" || p.code === "000660").reduce((x, p) => x + (p.w ?? 0), 0), 0) / r.decisions.length) * 10) / 10
+              : 0;
+            rows.push([srcLabel, label, st.ret, st.mdd, st.vol, st.sharpe, r.trades.length, semi]);
+            if (sec?.mom && sec?.trend) {
+              const ls = r.decisions[r.decisions.length - 1]?.sectors;
+              if (sec.source === "cluster") lastClu = ls;
+              else lastDart = ls;
+            }
+          }
+          const lab = (xs: string[] | undefined) => (xs?.length ? xs.map((x) => (x.startsWith("C:") ? x.slice(2) : sectorLabel(x))).join(", ") : "-");
+          stest = [
+            `\n### 섹터 신호 비교 (리밸런싱 ${rebalance}, 손절 -15%)`,
+            mdTable(["업종 정의", "설정", "수익률 %", "MDD %", "변동성 %", "샤프", "거래", "삼성전자·SK하이닉스 평균 비중 %"], rows),
+            `DART 업종 = KSIC 3자리. 주가 군집 = 리밸런싱마다 직전 120거래일(초반엔 있는 만큼) 일간 수익률에서 시장(시총가중) 수익률을 뺀 값의 상관을 구해, 평균 상관 0.3 이상인 종목끼리 묶음(그 시점까지의 주가만 사용). 섹터 지수는 유니버스 시가총액 가중. 모멘텀 = 최근 3개월(마지막 1주 제외) 섹터 수익률 상위 1/4 +5, 하위 1/4 -5 (3종목 이상 섹터만). 추세 = 섹터 지수가 60일 평균 아래면 -10. 한도 = 종목 max(20%, 유니버스 시총비중×0.8), 섹터 max(30%, 섹터 시총비중×0.8).`,
+            `마지막 리밸런싱 · DART 업종 — 강한: ${lab(lastDart?.top)} / 약한: ${lab(lastDart?.bottom)} / 60일 평균 아래: ${lab(lastDart?.down)}`,
+            `마지막 리밸런싱 · 주가 군집 — 강한: ${lab(lastClu?.top)} / 약한: ${lab(lastClu?.bottom)} / 60일 평균 아래: ${lab(lastClu?.down)}`,
+            ...(lastClu?.groups?.length ? [`\n주가 군집 (시가총액 큰 순, 3종목 이상):`, ...lastClu.groups.map((g) => `- ${g}`)] : []),
+          ];
+        }
         let ctest: string[] = [];
         if (core_test) {
           const rows: (string | number)[][] = [];
@@ -187,6 +229,11 @@ export function registerBacktestTools(server: McpServer) {
           ];
         }
         report.timings.engine = Math.round((Date.now() - t) / 100) / 10;
+        const tf = Date.now();
+        await storeFlush(25000);
+        const storeLine = storeEnabled()
+          ? `저장소(Vercel Blob): 묶음 ${storeStats.bucketsRead}개 읽음 · 저장된 데이터 사용 ${storeStats.hits}건 · 새로 받음 ${storeStats.misses}건 · 묶음 ${storeStats.written}개 저장 (${Math.round((Date.now() - tf) / 100) / 10}초)${storeStats.writeErrors ? ` · 저장 실패 ${storeStats.writeErrors}건` : ""}${storeStats.lastError ? ` · ${storeStats.lastError}` : ""}`
+          : "저장소 미연결: 데이터를 매번 원본에서 받습니다 (BLOB_READ_WRITE_TOKEN 없음).";
 
         const nav = base.nav;
         const ks = stats(nav.map((x) => x.kospi));
@@ -209,6 +256,7 @@ export function registerBacktestTools(server: McpServer) {
         const sells = base.trades.filter((x) => x.side === "매도").reduce((a, x) => a + x.amount, 0);
         const buys = base.trades.filter((x) => x.side === "매수").reduce((a, x) => a + x.amount, 0);
         const avgNav = nav.reduce((a, x) => a + x.nav, 0) / nav.length;
+        out.push(...stest);
         out.push(...ctest);
         out.push(...ptest);
         out.push(...wtest);
@@ -285,9 +333,12 @@ export function registerBacktestTools(server: McpServer) {
           for (const d of base.decisions) for (const p of d.picks) secs.set(input.stocks[p.code]?.sector ?? "?", 0);
           out.push(`\n업종 코드: ${[...secs.keys()].map((s) => `${s}=${sectorLabel(s)}`).join(", ")}`);
         }
+        out.push(`\n${storeLine}`);
         out.push(`\n모의 백테스트이며 투자 조언이 아닙니다.`);
         return textResult(out.join("\n"));
       } catch (e) {
+        // keep what was fetched before the failure
+        await storeFlush(15000).catch(() => undefined);
         return errorResult(e);
       }
     }

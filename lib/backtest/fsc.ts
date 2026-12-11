@@ -4,6 +4,7 @@
 //   {"response":{"header":{"resultCode":"00",...},"body":{"totalCount":2786,"items":{"item":[{"basDt":"20240102",
 //    "srtnCd":"900110","itmsNm":"...","mrktCtg":"KOSDAQ","clpr":"123","vs":"2","fltRt":"1.65",...,"mrktTotAmt":"49437642150"}]}}}}
 import type { DaySnap, Market } from "./marcap";
+import { storeGet, storeSet } from "./store";
 
 const URL_BASE = "https://apis.data.go.kr/1160100/GetStockSecuritiesInfoService_V2/getStockPriceInfo_V2";
 export const FSC_FIRST_DATE = "20200102";
@@ -51,6 +52,17 @@ async function pace() {
 
 const inflight = new Map<string, Promise<{ KOSPI: DaySnap; KOSDAQ: DaySnap } | "empty">>();
 
+// Compact form for the persistent store (NaN -> null).
+type Packed = { c: string[]; n: string[]; cl: (number | null)[]; b: (number | null)[]; cp: (number | null)[] };
+const pack = (d: DaySnap): Packed => {
+  const a = (x: Float64Array) => Array.from(x, (v) => (Number.isFinite(v) ? v : null));
+  return { c: d.code, n: d.name, cl: a(d.close), b: a(d.base), cp: a(d.cap) };
+};
+const unpack = (p: Packed): DaySnap => {
+  const a = (x: (number | null)[]) => Float64Array.from(x, (v) => (v === null ? NaN : v));
+  return { code: p.c, name: p.n, close: a(p.cl), base: a(p.b), cap: a(p.cp) };
+};
+
 // Both markets of one day in one call. "empty" = no rows that day (holiday, or not yet published).
 export function fscDay(key: string, date: string): Promise<{ KOSPI: DaySnap; KOSDAQ: DaySnap } | "empty"> {
   const hit = cache.get(date);
@@ -58,6 +70,13 @@ export function fscDay(key: string, date: string): Promise<{ KOSPI: DaySnap; KOS
   let p = inflight.get(date);
   if (p) return p;
   p = (async () => {
+    const bucketName = `fsc/${date.slice(0, 6)}`;
+    const stored = await storeGet<{ K: Packed; Q: Packed } | "empty">(bucketName, date);
+    if (stored) {
+      const v = stored === "empty" ? ("empty" as const) : { KOSPI: unpack(stored.K), KOSDAQ: unpack(stored.Q) };
+      cache.set(date, v);
+      return v;
+    }
     const u = new URL(URL_BASE);
     u.searchParams.set("serviceKey", key);
     u.searchParams.set("resultType", "json");
@@ -92,7 +111,10 @@ export function fscDay(key: string, date: string): Promise<{ KOSPI: DaySnap; KOS
         const out = items.length ? build(items) : ("empty" as const);
         // A recent empty day may only be unpublished yet: do not remember it.
         const age = (Date.now() - Date.UTC(+date.slice(0, 4), +date.slice(4, 6) - 1, +date.slice(6, 8))) / 86400000;
-        if (out !== "empty" || age > 6) cache.set(date, out);
+        if (out !== "empty" || age > 6) {
+          cache.set(date, out);
+          void storeSet(bucketName, date, out === "empty" ? "empty" : { K: pack(out.KOSPI), Q: pack(out.KOSDAQ) });
+        }
         if (cache.size > 800) cache.delete(cache.keys().next().value as string);
         return out;
       } catch (e) {

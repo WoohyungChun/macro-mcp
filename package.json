@@ -15,7 +15,8 @@
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
     "zod": "^3.25.76",
-    "hyparquet": "^1.0.0"
+    "hyparquet": "^1.0.0",
+    "@vercel/blob": "^1.1.1"
   },
   "devDependencies": {
     "@types/node": "^25.5.0",

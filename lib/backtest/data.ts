@@ -385,6 +385,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
   const excluded: Record<string, string> = {};
   let prev: string[] | null = null;
   for (const ud of o.universeDates) {
+    const caps: Record<string, number> = {};
     const pick = async (m: Market, topN: number) => {
       const s = await daySnap(keys, m, ud, src, 3);
       if (!s.code.length) throw new Error(`${ud}은 ${m} 거래일이 아닙니다. 유니버스 기준일을 거래일로 지정하세요.`);
@@ -394,6 +395,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
         .sort((a, b) => s.cap[b] - s.cap[a])
         .slice(0, topN);
       for (const i of idx) stocks[s.code[i]] ??= { code: s.code[i], name: s.name[i], market: m, sector: "?" };
+      for (const i of idx) caps[s.code[i]] = s.cap[i];
       return idx.map((i) => s.code[i]);
     };
     const codes = [...(await pick("KOSPI", o.kospiN)), ...(await pick("KOSDAQ", o.kosdaqN))];
@@ -405,7 +407,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
         hc++;
       }
     }
-    universes.push({ from: shiftDays(ud, 1), codes });
+    universes.push({ from: shiftDays(ud, 1), codes, caps });
     uniReport.push({
       date: ud,
       kospi: o.kospiN,

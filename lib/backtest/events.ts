@@ -6,6 +6,7 @@
 import { strFromU8, unzipSync } from "fflate";
 import { mapLimit } from "@/lib/krx";
 import { DART, dartJson, dartPace } from "./dart";
+import { storeGet, storeSet } from "./store";
 import type { FilingEvent } from "./engine";
 
 export interface Rule {
@@ -130,6 +131,12 @@ function decodeXml(b: Uint8Array): string {
 const textCache = new Map<string, string | null>();
 export async function docText(key: string, rcept: string): Promise<string | null> {
   if (textCache.has(rcept)) return textCache.get(rcept)!;
+  const bucketName = `dart/doc/${rcept.slice(0, 6)}`;
+  const stored = await storeGet<string>(bucketName, rcept);
+  if (stored !== undefined) {
+    textCache.set(rcept, stored);
+    return stored;
+  }
   let t: string | null = null;
   try {
     await dartPace();
@@ -147,6 +154,10 @@ export async function docText(key: string, rcept: string): Promise<string | null
     }
   } catch {
     t = null;
+  }
+  if (t !== null) {
+    t = t.slice(0, 60000);
+    void storeSet(bucketName, rcept, t);
   }
   textCache.set(rcept, t);
   if (textCache.size > 4000) textCache.delete(textCache.keys().next().value as string);

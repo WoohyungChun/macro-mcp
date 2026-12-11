@@ -1,5 +1,6 @@
 // DART helpers shared by the backtest and the disclosure-event tool.
 import { strFromU8, unzipSync } from "fflate";
+import { daysAgo, storeGet, storeSet } from "./store";
 
 export const DART = "https://opendart.fss.or.kr/api";
 
@@ -19,7 +20,29 @@ export function resetDartCalls() {
   dartCalls = 0;
 }
 
+// Answers that no longer change are kept in the persistent store: filing lists whose window ended over a week ago,
+// company profiles, and filed financial statements (only when DART returned data).
+function storeSlot(path: string, params: Record<string, string>): { bucket: string; key: string; keepEmpty: boolean } | null {
+  const key = Object.keys(params).sort().map((k) => `${k}=${params[k]}`).join("&");
+  if (path === "list.json" && params.end_de && daysAgo(params.end_de) > 7) return { bucket: `dart/list/${params.bgn_de ?? ""}_${params.end_de}`, key, keepEmpty: true };
+  if (path === "company.json") return { bucket: "dart/company", key, keepEmpty: false };
+  if (path === "fnlttMultiAcnt.json") return { bucket: `dart/fin/${params.bsns_year}_${params.reprt_code}`, key, keepEmpty: false };
+  return null;
+}
+
 export async function dartJson(path: string, params: Record<string, string>, key: string): Promise<Record<string, unknown>> {
+  const slot = storeSlot(path, params);
+  if (slot) {
+    const hit = await storeGet<Record<string, unknown>>(slot.bucket, slot.key);
+    if (hit) return hit;
+  }
+  const obj = await dartFetch(path, params, key);
+  const st = String(obj.status ?? "");
+  if (slot && (st === "000" || (st === "013" && slot.keepEmpty))) void storeSet(slot.bucket, slot.key, obj);
+  return obj;
+}
+
+async function dartFetch(path: string, params: Record<string, string>, key: string): Promise<Record<string, unknown>> {
   const u = new URL(`${DART}/${path}`);
   u.searchParams.set("crtfc_key", key);
   for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
