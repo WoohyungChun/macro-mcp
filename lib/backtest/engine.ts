@@ -768,7 +768,7 @@ export function attribution(res: EngineResult, input: EngineInput): { name: stri
     .sort((a, b) => b.pnl - a.pnl);
 }
 
-// Groups of stocks that move together: daily returns over 120 days minus the universe's cap-weighted return,
+// Groups of stocks that move together: daily returns over 120 days minus the universe's equal-weighted return,
 // correlated pairwise, then merged by average linkage while the average correlation between two groups is at least 0.3.
 // Uses only prices up to day j. Cached per input so every variant of one run shares the work.
 const clusterCache = new WeakMap<EngineInput, Map<number, { of: Record<string, string>; groups: string[] }>>();
@@ -801,16 +801,15 @@ export function clusterSectors(input: EngineInput, j: number, dec: string): { of
     }
   }
   const T = j - t0 + 1;
-  // market = cap-weighted mean return of the stocks above
+  // market = equal-weighted mean return of the stocks above
   const mkt: number[] = [];
   for (let t = 0; t < T; t++) {
     let v = 0, w = 0;
     for (let i = 0; i < codes.length; i++) {
       const x = R[i][t];
       if (!Number.isFinite(x)) continue;
-      const cw = caps[codes[i]] ?? 1;
-      v += cw * x;
-      w += cw;
+      v += x; // equal weight: a cap-weighted market would be mostly two semiconductor names
+      w += 1;
     }
     mkt.push(w ? v / w : 0);
   }
