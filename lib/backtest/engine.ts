@@ -86,6 +86,11 @@ export interface EngineOptions {
   value?: { metric: "per" | "pbr"; scope: "all" | "sector"; frac: number; pts: number; penaltyOnly?: boolean }; // valuation score: cheapest share +pts, most expensive share -pts (market cap now ÷ trailing net income or equity)
   exec?: "close" | "open" | "openAll" | "split"; // split: rebalance sells at the prior close, buys at the rebalance day's open; // close (default): rebalance at the prior close; open: rebalance at the rebalance day's open; openAll: also stops, disclosure exits and the NAV rule sell at the next day's open
   capital?: number;
+  cooldown?: boolean; // a name sold by the stop or a blocking disclosure is not bought again at the next rebalance
+  navHalfNext?: boolean; // after the NAV -10% rule fires, the next rebalance uses half the equity target
+  decideAt?: string; // live mode: score and pick on the last trading day for a decision dated decideAt (no simulation)
+  skip?: string[]; // live mode: codes left out (cooldown)
+  halfExposure?: boolean; // live mode: NAV rule fired since the last rebalance
 }
 
 export interface Trade {
@@ -142,6 +147,7 @@ export interface EngineResult {
   finalPositions: { code: string; name: string; shares: number; avg: number; price: number }[];
   quality: { label: string; eligible: number; excluded: number; top: { name: string; q: number }[] }[];
   openFills?: { used: number; missing: number };
+  live?: { decision: Decision; weights: Record<string, number>; cand: Pick[]; basedOn: string; sectorOf: Record<string, string>; vol20: Record<string, number> };
 }
 
 export const BUY = 0.001;
@@ -406,7 +412,8 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
 
   function macro(dec: string, j: number) {
     const decIso = `${dec.slice(0, 4)}-${dec.slice(4, 6)}-${dec.slice(6, 8)}`;
-    const past = input.macro.filter((m) => m.weekEnd < decIso);
+    const lagIso = (() => { const t = toDate(dec); t.setUTCDate(t.getUTCDate() - 4); return t.toISOString().slice(0, 10); })();
+    const past = input.macro.filter((m) => m.weekEnd <= lagIso); // a week ending Friday is published the next Monday (US), so it is known from Tuesday morning in Korea
     const sig: string[] = [];
     if (past.length >= 5) {
       const cur = past[past.length - 1];
@@ -529,7 +536,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
     return hit;
   }
 
-  function select(j: number, dec: string, noCorr: boolean) {
+  function select(j: number, dec: string, noCorr: boolean, skip?: Set<string>) {
     const { scores } = qualityFor(dec);
     const vs = opts.value ? valueScores(j, dec, Object.keys(scores)) : {};
     const cand: Pick[] = [];
@@ -541,6 +548,10 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
       const blk = blockedBy(c, dec);
       if (blk) {
         blocked.push([name(c), `${blk.label} ${blk.date}`]);
+        continue;
+      }
+      if (skip?.has(c)) {
+        blocked.push([name(c), "손절·공시 매도 후 재편입 금지(1회)"]);
         continue;
       }
       // A price that barely moves (annualized 20-day volatility under 5%) is pinned, halted or about to be delisted.
@@ -635,6 +646,37 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
   const periodKey = (d: string) =>
     freq === "week" ? isoWeek(d) : freq === "month" ? d.slice(0, 6) : `${d.slice(0, 4)}Q${Math.floor((+d.slice(4, 6) - 1) / 3)}`;
 
+  // ---- live mode: one decision from the last trading day's close, for a rebalance dated decideAt
+  if (opts.decideAt) {
+    const j = endIdx;
+    const dec = opts.decideAt;
+    const { exp: exp0, sig } = macro(dec, j);
+    const exp = opts.halfExposure ? exp0 / 2 : exp0;
+    const { pick, cand, skipped, blocked, eligible } = select(j, dec, !!opts.noCorr, new Set(opts.skip ?? []));
+    const w = weights(pick, j, exp);
+    const sectorOf: Record<string, string> = {};
+    const vol20: Record<string, number> = {};
+    for (const x of cand) {
+      sectorOf[x.code] = secOf(x.code, j, dec);
+      const r = plainRets(x.code, j, 20);
+      if (r.length >= 5) vol20[x.code] = r1(stdev(r) * Math.sqrt(250) * 100);
+    }
+    const decision: Decision = {
+      date: dec,
+      basedOn: dates[j],
+      exposure: exp,
+      signals: opts.halfExposure ? [...sig, "NAV -10% 규칙 발동(목표 절반)"] : sig,
+      picks: pick.map((p) => ({ ...p, w: r1((w[p.code] ?? 0) * 100) })),
+      nearMiss: cand.filter((x) => !pick.includes(x)).slice(0, 5).map((x) => ({ name: x.name, total: x.total })),
+      corrSkipped: skipped,
+      blocked,
+      actions: [],
+      eligible,
+      ...(opts.sector ? { sectors: (({ top, bottom, down }) => ({ top, bottom, down }))(sectorInfo(j, dec)) } : {}),
+    };
+    return { nav: [], trades: [], decisions: [decision], finalPositions: [], quality: qualityReport, live: { decision, weights: w, cand, basedOn: dates[j], sectorOf, vol20 } };
+  }
+
   // ---- simulation
   let cash = capital;
   const pos = new Map<string, { shares: number; avg: number }>();
@@ -652,7 +694,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
     }
     return lastPx[c] ?? 0;
   };
-  const execMode = opts.exec ?? "close";
+  const execMode = opts.exec ?? "openAll";
   let openUsed = 0, openMissing = 0;
   const openAt = (c: string, i: number): number => {
     const v = input.po?.[c]?.[i];
@@ -665,6 +707,8 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
   };
   type Pending = { c: string; half: boolean; why: string };
   let pending: Pending[] = [];
+  const cool = new Set<string>(); // sold by the stop or a blocking disclosure since the last rebalance
+  let navFired = false; // NAV rule fired since the last rebalance
   let resetPeakAfterPending = false;
   const navAt = (i: number) => {
     let v = cash;
@@ -712,8 +756,13 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
     if (isRebal) {
       const j = i - 1;
       const pd = dates[j];
-      const { exp, sig } = macro(d, j);
-      const { pick, cand, skipped, blocked, eligible } = select(j, d, !!opts.noCorr);
+      const m0 = macro(d, j);
+      const half = !!opts.navHalfNext && navFired;
+      const exp = half ? m0.exp / 2 : m0.exp;
+      const sig = half ? [...m0.sig, "NAV -10% 규칙 발동(목표 절반)"] : m0.sig;
+      const { pick, cand, skipped, blocked, eligible } = select(j, d, !!opts.noCorr, opts.cooldown ? cool : undefined);
+      cool.clear();
+      navFired = false;
       const w = weights(pick, j, exp);
       const atOpen = execMode === "open" || execMode === "openAll";
       const split = execMode === "split";
@@ -778,6 +827,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
       if (v === null || v === undefined) continue;
       const blk = blockedBy(c, d);
       if (blk && blk.key !== "halt") {
+        cool.add(c);
         if (execMode === "openAll") pending.push({ c, half: false, why: `공시 제외: ${blk.label} (다음날 시가)` });
         else trade(c, -p.shares, v, d, `공시 제외: ${blk.label}`);
       }
@@ -786,6 +836,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
       for (const [c, p] of [...pos]) {
         const v = px[c]?.[i];
         if (v !== null && v !== undefined && v <= p.avg * (1 - stopPct)) {
+          cool.add(c);
           if (execMode === "openAll") {
             if (!pending.some((x) => x.c === c)) pending.push({ c, half: false, why: `손절 -${Math.round(stopPct * 100)}% (다음날 시가)` });
           } else trade(c, -p.shares, v, d, `손절 -${Math.round(stopPct * 100)}%`);
@@ -797,6 +848,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
     if (navRule && N <= 0.9 * peak && pos.size && execMode === "openAll" && !resetPeakAfterPending) {
       for (const [c] of [...pos]) if (!pending.some((x) => x.c === c)) pending.push({ c, half: true, why: "NAV -10% 절반축소 (다음날 시가)" });
       resetPeakAfterPending = true;
+      navFired = true;
     } else if (navRule && N <= 0.9 * peak && pos.size && execMode !== "openAll") {
       for (const [c, p] of [...pos]) {
         const h = Math.floor(p.shares / 2);
@@ -804,6 +856,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
       }
       N = navAt(i);
       peak = N;
+      navFired = true;
     }
     navHist.push({ date: d, nav: Math.round(N), cash: Math.round(cash), n: pos.size, kospi: input.kospi[d] ?? NaN });
   }

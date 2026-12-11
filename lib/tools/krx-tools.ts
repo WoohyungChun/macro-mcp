@@ -184,13 +184,13 @@ Args:
   - market: KOSPI or KOSDAQ (call once per market)
   - codes: 6-character stock codes (digits, or digits and capital letters for newer listings such as 0126Z0), up to 60
   - start, end: YYYYMMDD; at most 80 weekdays per call (split longer periods)
-  - field (optional): close (default) or mktcap (market cap in KRW)`,
+  - field (optional): close (default), open (opening price) or mktcap (market cap in KRW)`,
       inputSchema: {
         market: marketArg,
         codes: z.array(z.string().regex(/^[0-9A-Z]{6}$/)).min(1).max(60),
         start: z.string().regex(/^\d{8}$/),
         end: z.string().regex(/^\d{8}$/),
-        field: z.enum(["close", "mktcap"]).default("close"),
+        field: z.enum(["close", "open", "mktcap"]).default("close"),
         api_key: keyArg,
       },
       annotations: RO,
@@ -215,14 +215,14 @@ Args:
             const r = map.get(c);
             if (!r) return "";
             missing.delete(c);
-            const v = num(field === "mktcap" ? r.MKTCAP : r.TDD_CLSPRC);
+            const v = num(field === "mktcap" ? r.MKTCAP : field === "open" ? r.TDD_OPNPRC : r.TDD_CLSPRC);
             return Number.isFinite(v) && v > 0 ? String(Math.round(v)) : "";
           });
           lines.push([d, ...cells].join(","));
         }
         const note = missing.size ? `\n\n${market}에서 찾지 못한 코드: ${[...missing].join(", ")}` : "";
         return textResult(
-          `## ${market} 일별 ${field === "mktcap" ? "시가총액" : "종가"} (${start}~${end}, 거래일 ${tradingDays}일)\n\n\`\`\`csv\n${lines.join("\n")}\n\`\`\`${note}\n\n출처: 한국거래소 KRX Open API`
+          `## ${market} 일별 ${field === "mktcap" ? "시가총액" : field === "open" ? "시가" : "종가"} (${start}~${end}, 거래일 ${tradingDays}일)\n\n\`\`\`csv\n${lines.join("\n")}\n\`\`\`${note}\n\n출처: 한국거래소 KRX Open API`
         );
       } catch (e) {
         return errorResult(e);
@@ -274,10 +274,10 @@ Args:
         );
         const recent = bars.slice(-15).reverse();
         const table = mdTable(
-          ["날짜", "종가", "등락", "고가", "저가", "거래대금"],
+          ["날짜", "시가", "종가", "등락", "고가", "저가", "거래대금"],
           recent.map((b, i) => {
             const prev = recent[i + 1] ?? bars[bars.length - 16];
-            return [b.date, won(b.close), prev ? pct((b.close / prev.close - 1) * 100, 2) : null, won(b.high), won(b.low), eok(b.value)];
+            return [b.date, won(b.open), won(b.close), prev ? pct((b.close / prev.close - 1) * 100, 2) : null, won(b.high), won(b.low), eok(b.value)];
           })
         );
         return textResult(
