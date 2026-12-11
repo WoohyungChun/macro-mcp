@@ -267,12 +267,63 @@ function toFinancials(r: RawReport, prevAnnual: RawReport | undefined, annual: b
   };
 }
 
+const K_REP: Record<number, Rep> = { 1: "11013", 2: "11012", 3: "11014", 4: "11011" };
+const REP_K: Record<Rep, number> = { "11013": 1, "11012": 2, "11014": 3, "11011": 4 };
+const median = (a: number[]) => {
+  const s = [...a].sort((x, y) => x - y);
+  return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
+};
+// Quarterly operating profit and growth as known once report (Y, K) is filed (K: 1 = Q1, 2 = half, 3 = Q3, 4 = annual).
+// A quarter = YTD of its report minus YTD of the report before it; a year-earlier YTD can also come from the prior-year
+// column of a later report, but only from reports already filed at (Y, K).
+export function quarterly(reports: Map<string, Record<string, RawReport>>, code: string, Y: number, K: number) {
+  const filed = (y: number, k: number) => y < Y || (y === Y && k <= K);
+  const cum = (field: "rev" | "op", y: number, k: number): number => {
+    if (k === 0) return 0;
+    if (filed(y, k)) {
+      const r = reports.get(`${y}:${K_REP[k]}`)?.[code];
+      if (r && Number.isFinite(r[field])) return r[field];
+    }
+    if (filed(y + 1, k)) {
+      const r = reports.get(`${y + 1}:${K_REP[k]}`)?.[code];
+      const v = r?.[field === "rev" ? "revP" : "opP"];
+      if (v !== undefined && Number.isFinite(v)) return v;
+    }
+    return NaN;
+  };
+  const q = (field: "rev" | "op", y: number, k: number) => cum(field, y, k) - cum(field, y, k - 1);
+  const last4: [number, number][] = [];
+  for (let i = 0, y = Y, k = K; i < 4; i++) {
+    last4.push([y, k]);
+    k--;
+    if (k === 0) { k = 4; y--; }
+  }
+  const qOp = last4.map(([y, k]) => q("op", y, k));
+  const qOpLY = q("op", Y - 1, K);
+  const gr = (cur: number, prev: number, isOp: boolean) =>
+    !Number.isFinite(cur) || !Number.isFinite(prev) ? NaN : prev > 0 ? (cur / prev - 1) * 100 : isOp ? (cur > 0 ? 100 : -100) : 0;
+  const gR = last4.map(([y, k]) => gr(q("rev", y, k), q("rev", y - 1, k), false)).filter(Number.isFinite);
+  const gO = last4.map(([y, k]) => gr(q("op", y, k), q("op", y - 1, k), true)).filter(Number.isFinite).map((x) => Math.max(-100, Math.min(200, x)));
+  return {
+    qOp,
+    qOpLY,
+    gRevQ: gR.length === 4 ? median(gR) : NaN,
+    gOpQ: gO.length === 4 ? median(gO) : NaN,
+  };
+}
+
 async function quarterlyFinancials(key: string, corps: { code: string; corp: string }[], start: string, end: string) {
   const sched = finSchedule(start, end);
   const need = new Map<string, { year: number; rep: Rep }>();
   for (const p of sched) {
     need.set(`${p.year}:${p.rep}`, { year: p.year, rep: p.rep });
     if (p.rep !== "11011") need.set(`${p.year - 1}:11011`, { year: p.year - 1, rep: "11011" });
+    // quarterly figures for the earnings-quality checks: every report of this year up to this one, and all of last year
+    const K = REP_K[p.rep];
+    for (let k = 1; k <= 4; k++) {
+      need.set(`${p.year - 1}:${K_REP[k]}`, { year: p.year - 1, rep: K_REP[k] });
+      if (k <= K) need.set(`${p.year}:${K_REP[k]}`, { year: p.year, rep: K_REP[k] });
+    }
   }
   const keys = [...need.keys()];
   const got = await mapLimit(keys, 2, (k) => periodicReport(key, corps, need.get(k)!.year, need.get(k)!.rep));
@@ -290,7 +341,10 @@ async function quarterlyFinancials(key: string, corps: { code: string; corp: str
     for (const { code } of corps) {
       const r = cur[code];
       const f = r ? toFinancials(r, ann[code], p.rep === "11011") : null;
-      if (f) data[code] = f;
+      if (f) {
+        Object.assign(f, quarterly(reports, code, p.year, REP_K[p.rep]));
+        data[code] = f;
+      }
       else if (prev[code]) {
         data[code] = prev[code]; // report not filed yet or incomplete: keep the last known figures
         c++;

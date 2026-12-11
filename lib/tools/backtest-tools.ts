@@ -50,6 +50,7 @@ export function registerBacktestTools(server: McpServer) {
         sector_score: z.boolean().default(true).describe("Base run adds the DART-industry sector momentum score (3 months, top/bottom quarter of sectors ±5) as the live fund does from January 2027; false = the earlier rules without it"),
         valuation_test: z.boolean().default(false).describe("Also compare valuation scores on top of the base run: PER (market cap ÷ trailing net income) or PBR rank among eligible stocks or within the DART industry; cheapest share +points, most expensive share -points"),
         exec_test: z.boolean().default(false).describe("Also compare execution prices: everything at the prior close (old, not tradable), rebalance at the open but stops at the same close, everything at the open (current default), rebalance sells at the prior close and buys at the open"),
+        earn_test: z.boolean().default(false).describe("Also compare earnings-quality rules: one quarter over 50/60% of the last 4 quarters' operating profit -5/-10, latest quarter's operating profit below both the previous quarter and the same quarter a year earlier -5/-10, growth = median of the last 4 quarters' year-on-year growth, and combinations"),
         fix_test: z.boolean().default(false).describe("Also compare: no re-entry for one rebalance after a stop or disclosure sale, the NAV -10% rule also halving the next rebalance's equity target, and both"),
         sector_mom_test: z.boolean().default(false).describe("Also test the DART-industry sector momentum score over lookback 1/3/6 months × top/bottom share 1/4 or 1/3 × points ±3/±5/±10 (the base run has no sector score)"),
         core_test: z.boolean().default(false).describe("Also compare core-satellite: a share of the fund (0/30/50/70%) held in a KOSPI index fund (proxy: KOSPI price index, no dividends, 0.05% cost on rebalanced amount), the rest in the quality fund, sleeves reset to target on the first trading day of each month"),
@@ -62,7 +63,7 @@ export function registerBacktestTools(server: McpServer) {
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test, core_test, sector_test, sector_mom_test, sector_score, valuation_test, exec_test, fix_test }) => {
+    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test, core_test, sector_test, sector_mom_test, sector_score, valuation_test, exec_test, fix_test, earn_test }) => {
       try {
         resetStoreStats();
         storeForget();
@@ -177,6 +178,34 @@ export function registerBacktestTools(server: McpServer) {
           ftest = [
             `\n### 규칙 보완 비교 (리밸런싱 ${rebalance}, 모두 시가 체결${SEC ? ", 섹터 모멘텀 포함" : ""})`,
             mdTable(["설정", "수익률 %", "MDD %", "변동성 %", "샤프", "거래", "매수"], rows),
+          ];
+        }
+        let etest: string[] = [];
+        if (earn_test) {
+          const rows: (string | number)[][] = [];
+          type EQ = NonNullable<NonNullable<Parameters<typeof runBacktest>[1]>["earnQ"]>;
+          const sets: [string, EQ | null][] = [
+            ["현재 규칙", null],
+            ["A 쏠림 60% → -10", { concShare: 0.6, concPts: 10 }],
+            ["A 쏠림 50% → -10", { concShare: 0.5, concPts: 10 }],
+            ["A 쏠림 60% → -5", { concShare: 0.6, concPts: 5 }],
+            ["B 둔화 → -5", { decelPts: 5 }],
+            ["B 둔화 → -10", { decelPts: 10 }],
+            ["C 성장률 = 최근 4분기 전년비 중간값", { medGrowth: true }],
+            ["A(60%,-10) + B(-5)", { concShare: 0.6, concPts: 10, decelPts: 5 }],
+            ["A(60%,-10) + C", { concShare: 0.6, concPts: 10, medGrowth: true }],
+            ["A + B + C", { concShare: 0.6, concPts: 10, decelPts: 5, medGrowth: true }],
+          ];
+          for (const [label, eq] of sets) {
+            const r = eq ? runBacktest(input, { rebalance, sector: SEC, earnQ: eq }) : base;
+            const st = stats(r.nav.map((x) => x.nav));
+            const hits = eq ? r.decisions.reduce((a, d) => a + d.picks.filter((p) => p.eq).length, 0) : 0;
+            rows.push([label, st.ret, st.mdd, st.vol, st.sharpe, r.trades.length, hits]);
+          }
+          etest = [
+            `\n### 이익의 질 규칙 비교 (리밸런싱 ${rebalance}, 모두 시가 체결${SEC ? ", 섹터 모멘텀 포함" : ""})`,
+            mdTable(["설정", "수익률 %", "MDD %", "변동성 %", "샤프", "거래", "감점 받고도 편입된 횟수"], rows),
+            `분기 영업이익은 정기보고서 누적값의 차이(공시 기한 다음 날부터 사용). A: 최근 4분기 영업이익 합이 양수이고 한 분기가 그 합의 기준 비율을 넘으면 감점. B: 최근 분기 영업이익이 직전 분기와 전년 같은 분기보다 모두 작으면 감점. C: 퀄리티의 매출·영업이익 성장률을 누적 대비 대신 최근 4분기 각각의 전년 같은 분기 대비 성장률 중간값으로.`,
           ];
         }
         let vtest: string[] = [];
@@ -346,6 +375,7 @@ export function registerBacktestTools(server: McpServer) {
         const avgNav = nav.reduce((a, x) => a + x.nav, 0) / nav.length;
         out.push(...xtest);
         out.push(...ftest);
+        out.push(...etest);
         out.push(...vtest);
         out.push(...mtest);
         out.push(...stest);

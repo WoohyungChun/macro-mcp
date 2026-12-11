@@ -19,6 +19,10 @@ export interface Financials {
   liab: number;
   gRev?: number; // revenue growth %, when given directly (quarterly data: YTD vs same period last year)
   gOp?: number; // operating-profit growth %, same basis
+  qOp?: number[]; // operating profit of the last 4 quarters, newest first (from the reports in force)
+  qOpLY?: number; // operating profit of the same quarter a year earlier as qOp[0]
+  gRevQ?: number; // median of the last 4 quarters' revenue growth vs the same quarter a year earlier, %
+  gOpQ?: number; // same for operating profit
 }
 
 export interface FilingEvent {
@@ -91,6 +95,7 @@ export interface EngineOptions {
   decideAt?: string; // live mode: score and pick on the last trading day for a decision dated decideAt (no simulation)
   skip?: string[]; // live mode: codes left out (cooldown)
   halfExposure?: boolean; // live mode: NAV rule fired since the last rebalance
+  earnQ?: { concShare?: number; concPts?: number; decelPts?: number; medGrowth?: boolean }; // earnings quality: one quarter over concShare of the last 4 quarters' operating profit → -concPts; latest quarter below both the previous quarter and the same quarter a year earlier → -decelPts; growth = median of the last 4 quarters' year-on-year growth
 }
 
 export interface Trade {
@@ -112,6 +117,7 @@ export interface Pick {
   trend: number;
   dd: number;
   event: number;
+  eq?: number; // earnings-quality points
   sec?: number;
   val?: number;
   total: number;
@@ -207,7 +213,8 @@ interface Quality {
 export function scoreQuality(
   codes: string[],
   fin: Record<string, Financials>,
-  excluded: Record<string, string>
+  excluded: Record<string, string>,
+  medGrowth = false
 ): { scores: Record<string, Quality>; excluded: Record<string, string> } {
   type M = { code: string; roe: number; opm: number; debt: number; g: number; og: number };
   const ok: M[] = [];
@@ -231,8 +238,8 @@ export function scoreQuality(
       ex[c] = why.join(", ");
       continue;
     }
-    const g = f.gRev ?? (f.revPrev > 0 ? (f.rev / f.revPrev - 1) * 100 : 0);
-    let og = f.gOp ?? (f.opPrev > 0 ? (f.op / f.opPrev - 1) * 100 : f.op > 0 ? 100 : -100);
+    const g = medGrowth && Number.isFinite(f.gRevQ) ? f.gRevQ! : f.gRev ?? (f.revPrev > 0 ? (f.rev / f.revPrev - 1) * 100 : 0);
+    let og = medGrowth && Number.isFinite(f.gOpQ) ? f.gOpQ! : f.gOp ?? (f.opPrev > 0 ? (f.op / f.opPrev - 1) * 100 : f.op > 0 ? 100 : -100);
     og = Math.max(-100, Math.min(200, og));
     ok.push({ code: c, roe: (f.ni / f.equity) * 100, opm: (f.op / f.rev) * 100, debt, g, og });
   }
@@ -305,7 +312,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
     const key = fin.n ? `${u.from}|${f.fy}|${dec}` : `${u.from}|${f.fy}`;
     let hit = qCache.get(key);
     if (!hit) {
-      hit = scoreQuality(u.codes, fin.data, input.excluded);
+      hit = scoreQuality(u.codes, fin.data, input.excluded, !!opts.earnQ?.medGrowth);
       qCache.set(key, hit);
       const top = Object.entries(hit.scores)
         .sort((a, b) => b[1].q - a[1].q)
@@ -318,7 +325,20 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
         top,
       });
     }
-    return hit;
+    return { ...hit, fin: fin.data };
+  }
+
+  // earnings-quality points (0 or negative)
+  function earnPts(f: Financials | undefined): number {
+    const o = opts.earnQ;
+    if (!o || !f?.qOp || f.qOp.length < 4 || !f.qOp.every(Number.isFinite)) return 0;
+    let pts = 0;
+    if (o.concShare && o.concPts) {
+      const sum = f.qOp.reduce((a, b) => a + b, 0);
+      if (sum > 0 && Math.max(...f.qOp) / sum > o.concShare) pts -= o.concPts;
+    }
+    if (o.decelPts && Number.isFinite(f.qOpLY) && f.qOp[0] < f.qOp[1] && f.qOp[0] < f.qOpLY!) pts -= o.decelPts;
+    return pts;
   }
 
   const closesUpTo = (c: string, i: number, n: number): number[] => {
@@ -537,7 +557,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
   }
 
   function select(j: number, dec: string, noCorr: boolean, skip?: Set<string>) {
-    const { scores } = qualityFor(dec);
+    const { scores, fin: finNow } = qualityFor(dec);
     const vs = opts.value ? valueScores(j, dec, Object.keys(scores)) : {};
     const cand: Pick[] = [];
     const blocked: [string, string][] = [];
@@ -569,7 +589,8 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
       const ev = eventScore(c, dec).score;
       const sc = opts.sector?.mom || opts.sector?.trend ? sectorInfo(j, dec).score[secOf(c, j, dec)] ?? 0 : 0;
       const vv = vs[c] ?? 0;
-      cand.push({ code: c, name: name(c), q: s.q, trend: tr, dd: r1(dd * 100), event: ev, ...(sc ? { sec: sc } : {}), ...(vv ? { val: vv } : {}), total: r1(s.q + tr + ev + sc + vv) });
+      const eq = earnPts(finNow[c]);
+      cand.push({ code: c, name: name(c), q: s.q, trend: tr, dd: r1(dd * 100), event: ev, ...(eq ? { eq } : {}), ...(sc ? { sec: sc } : {}), ...(vv ? { val: vv } : {}), total: r1(s.q + tr + ev + eq + sc + vv) });
     }
     cand.sort((a, b) => b.total - a.total || b.q - a.q || (a.code < b.code ? -1 : 1));
     const pick: Pick[] = [];
