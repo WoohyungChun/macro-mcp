@@ -7,6 +7,7 @@ import { registerFredTools } from "./fred-tools";
 import { registerKrxTools } from "./krx-tools";
 import { registerBacktestTools } from "./backtest-tools";
 import { registerDartEventTools } from "./dart-events-tools";
+import { registerSectorTools } from "./sector-tools";
 
 function registerStatusTool(server: McpServer) {
   server.registerTool(
@@ -41,4 +42,5 @@ export function registerAllTools(server: McpServer) {
   registerKrxTools(server);
   registerBacktestTools(server);
   registerDartEventTools(server);
+  registerSectorTools(server);
 }

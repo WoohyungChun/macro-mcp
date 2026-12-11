@@ -91,7 +91,7 @@ async function krxDay(key: string, market: Market, date: string, emptyRetries = 
 export type PriceSource = "auto" | "fsc" | "krx" | "marcap";
 const srcCount = { fsc: 0, marcap: 0, krx: 0, holiday: 0 };
 const daysAgo = (d: string) => (Date.now() - Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8))) / 86400000;
-async function daySnap(keys: { krx: string; fsc?: string }, market: Market, date: string, src: PriceSource, emptyRetries = 1): Promise<DaySnap> {
+export async function daySnap(keys: { krx: string; fsc?: string }, market: Market, date: string, src: PriceSource, emptyRetries = 1): Promise<DaySnap> {
   if ((src === "auto" || src === "fsc") && keys.fsc && date >= FSC_FIRST_DATE) {
     const f = await fscDay(keys.fsc, date);
     if (f !== "empty") {
@@ -122,7 +122,7 @@ async function daySnap(keys: { krx: string; fsc?: string }, market: Market, date
   return krxDay(keys.krx, market, date, emptyRetries);
 }
 
-function weekdays(from: string, to: string): string[] {
+export function weekdays(from: string, to: string): string[] {
   const out: string[] = [];
   const d = new Date(Date.UTC(+from.slice(0, 4), +from.slice(4, 6) - 1, +from.slice(6, 8)));
   const end = Date.UTC(+to.slice(0, 4), +to.slice(4, 6) - 1, +to.slice(6, 8));
@@ -136,7 +136,7 @@ function weekdays(from: string, to: string): string[] {
 function ymd(d: Date) {
   return `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, "0")}${String(d.getUTCDate()).padStart(2, "0")}`;
 }
-function shiftDays(s: string, days: number) {
+export function shiftDays(s: string, days: number) {
   const d = new Date(Date.UTC(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8)));
   d.setUTCDate(d.getUTCDate() + days);
   return ymd(d);
@@ -302,7 +302,7 @@ async function quarterlyFinancials(key: string, corps: { code: string; corp: str
 }
 
 const sectorCache = new Map<string, string>();
-async function sectors(key: string, corps: { code: string; corp: string }[]): Promise<Record<string, string>> {
+export async function sectors(key: string, corps: { code: string; corp: string }[]): Promise<Record<string, string>> {
   const out: Record<string, string> = {};
   await mapLimit(corps, 8, async (c) => {
     let s = sectorCache.get(c.corp);
