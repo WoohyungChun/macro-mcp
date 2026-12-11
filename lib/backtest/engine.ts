@@ -57,6 +57,7 @@ export interface MacroWeek {
 export interface EngineInput {
   dates: string[]; // trading days, ascending, including the lookback window
   px: Record<string, (number | null)[]>; // adjusted closes aligned with dates
+  po?: Record<string, (number | null)[]>; // adjusted opening prices, same alignment (when the source gives them)
   stocks: Record<string, StockInfo>;
   universes: { from: string; codes: string[]; caps?: Record<string, number>; date?: string }[]; // decision date >= from uses this list; caps = market cap on the universe date
   financials: { fy: string; from: string; data: Record<string, Financials> }[];
@@ -83,6 +84,7 @@ export interface EngineOptions {
   prelimScore?: boolean; // score operating-profit momentum from preliminary earnings // correlation ≥0.85 filter (default), at most 2 names per sector, or both
   sector?: { mom?: boolean; trend?: boolean; caps?: boolean; source?: "dart" | "cluster"; momDays?: number; momFrac?: number; momPts?: number }; // source: DART industry code (default) or groups of stocks that move together (120-day residual-return correlation, rebuilt at every rebalance); also used for the 30% sector cap // sector signals: 3-month relative strength score, 60-day sector trend penalty, index-aware name/sector caps
   value?: { metric: "per" | "pbr"; scope: "all" | "sector"; frac: number; pts: number; penaltyOnly?: boolean }; // valuation score: cheapest share +pts, most expensive share -pts (market cap now ÷ trailing net income or equity)
+  exec?: "close" | "open" | "openAll"; // close (default): rebalance at the prior close; open: rebalance at the rebalance day's open; openAll: also stops, disclosure exits and the NAV rule sell at the next day's open
   capital?: number;
 }
 
@@ -139,6 +141,7 @@ export interface EngineResult {
   decisions: Decision[];
   finalPositions: { code: string; name: string; shares: number; avg: number; price: number }[];
   quality: { label: string; eligible: number; excluded: number; top: { name: string; q: number }[] }[];
+  openFills?: { used: number; missing: number };
 }
 
 export const BUY = 0.001;
@@ -649,6 +652,20 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
     }
     return lastPx[c] ?? 0;
   };
+  const execMode = opts.exec ?? "close";
+  let openUsed = 0, openMissing = 0;
+  const openAt = (c: string, i: number): number => {
+    const v = input.po?.[c]?.[i];
+    if (v !== null && v !== undefined && v > 0) {
+      openUsed++;
+      return v;
+    }
+    openMissing++;
+    return priceAt(c, i - 1); // no opening price: the prior close
+  };
+  type Pending = { c: string; half: boolean; why: string };
+  let pending: Pending[] = [];
+  let resetPeakAfterPending = false;
   const navAt = (i: number) => {
     let v = cash;
     for (const [c, p] of pos) v += p.shares * priceAt(c, i);
@@ -676,15 +693,34 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
   for (let i = startIdx; i <= endIdx; i++) {
     const d = dates[i];
     const isRebal = (i > startIdx && periodKey(dates[i - 1]) !== periodKey(d)) || i === startIdx + 1;
+    // Sells decided at yesterday's close (openAll): done at today's open, before anything else.
+    if (pending.length) {
+      for (const pd of pending) {
+        const p = pos.get(pd.c);
+        if (!p) continue;
+        const q = pd.half ? Math.floor(p.shares / 2) : p.shares;
+        if (q) trade(pd.c, -q, openAt(pd.c, i), d, pd.why);
+      }
+      pending = [];
+      if (resetPeakAfterPending) {
+        let v = cash;
+        for (const [c, p] of pos) v += p.shares * openAt(c, i);
+        peak = v;
+        resetPeakAfterPending = false;
+      }
+    }
     if (isRebal) {
       const j = i - 1;
       const pd = dates[j];
       const { exp, sig } = macro(d, j);
       const { pick, cand, skipped, blocked, eligible } = select(j, d, !!opts.noCorr);
       const w = weights(pick, j, exp);
-      const NAV = navAt(j);
+      const atOpen = execMode !== "close";
+      const px0 = (c: string) => (atOpen ? openAt(c, i) : priceAt(c, j));
+      let NAV = cash;
+      for (const [c, p] of pos) NAV += p.shares * px0(c);
       const cur: Record<string, number> = {};
-      for (const [c, p] of pos) cur[c] = (p.shares * priceAt(c, j)) / NAV;
+      for (const [c, p] of pos) cur[c] = (p.shares * px0(c)) / NAV;
       const all = [...new Set([...Object.keys(cur), ...Object.keys(w)])].sort(
         (a, b) => (w[a] ?? 0) - (cur[a] ?? 0) - ((w[b] ?? 0) - (cur[b] ?? 0))
       );
@@ -693,7 +729,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
         const tw = w[c] ?? 0;
         const cw = cur[c] ?? 0;
         if (Math.abs(tw - cw) < 0.02 && !(tw === 0 && cw > 0)) continue;
-        const p = priceAt(c, j);
+        const p = px0(c);
         if (!(p > 0)) continue;
         let sh: number;
         let why: string;
@@ -706,7 +742,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
           why = cw === 0 ? "신규편입" : sh > 0 ? "비중확대" : "비중축소";
         }
         if (sh) {
-          trade(c, sh, p, pd, why);
+          trade(c, sh, p, atOpen ? d : pd, why);
           acts.push(`${name(c)} ${why}`);
         }
       }
@@ -738,17 +774,27 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
       const v = px[c]?.[i];
       if (v === null || v === undefined) continue;
       const blk = blockedBy(c, d);
-      if (blk && blk.key !== "halt") trade(c, -p.shares, v, d, `공시 제외: ${blk.label}`);
+      if (blk && blk.key !== "halt") {
+        if (execMode === "openAll") pending.push({ c, half: false, why: `공시 제외: ${blk.label} (다음날 시가)` });
+        else trade(c, -p.shares, v, d, `공시 제외: ${blk.label}`);
+      }
     }
     if (stopPct !== null) {
       for (const [c, p] of [...pos]) {
         const v = px[c]?.[i];
-        if (v !== null && v !== undefined && v <= p.avg * (1 - stopPct)) trade(c, -p.shares, v, d, `손절 -${Math.round(stopPct * 100)}%`);
+        if (v !== null && v !== undefined && v <= p.avg * (1 - stopPct)) {
+          if (execMode === "openAll") {
+            if (!pending.some((x) => x.c === c)) pending.push({ c, half: false, why: `손절 -${Math.round(stopPct * 100)}% (다음날 시가)` });
+          } else trade(c, -p.shares, v, d, `손절 -${Math.round(stopPct * 100)}%`);
+        }
       }
     }
     let N = navAt(i);
     peak = Math.max(peak, N);
-    if (navRule && N <= 0.9 * peak && pos.size) {
+    if (navRule && N <= 0.9 * peak && pos.size && execMode === "openAll" && !resetPeakAfterPending) {
+      for (const [c] of [...pos]) if (!pending.some((x) => x.c === c)) pending.push({ c, half: true, why: "NAV -10% 절반축소 (다음날 시가)" });
+      resetPeakAfterPending = true;
+    } else if (navRule && N <= 0.9 * peak && pos.size && execMode !== "openAll") {
       for (const [c, p] of [...pos]) {
         const h = Math.floor(p.shares / 2);
         if (h) trade(c, -h, priceAt(c, i), d, "NAV -10% 절반축소");
@@ -765,6 +811,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
     decisions,
     finalPositions: [...pos].map(([c, p]) => ({ code: c, name: name(c), shares: p.shares, avg: Math.round(p.avg), price: priceAt(c, last) })),
     quality: qualityReport,
+    openFills: { used: openUsed, missing: openMissing },
   };
 }
 

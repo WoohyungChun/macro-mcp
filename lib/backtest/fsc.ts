@@ -13,9 +13,9 @@ type Item = Record<string, string>;
 const cache = new Map<string, { KOSPI: DaySnap; KOSDAQ: DaySnap } | "empty">();
 
 function build(items: Item[]): { KOSPI: DaySnap; KOSDAQ: DaySnap } {
-  const acc: Record<Market, { code: string[]; name: string[]; close: number[]; base: number[]; cap: number[] }> = {
-    KOSPI: { code: [], name: [], close: [], base: [], cap: [] },
-    KOSDAQ: { code: [], name: [], close: [], base: [], cap: [] },
+  const acc: Record<Market, { code: string[]; name: string[]; close: number[]; base: number[]; cap: number[]; open: number[] }> = {
+    KOSPI: { code: [], name: [], close: [], base: [], cap: [], open: [] },
+    KOSDAQ: { code: [], name: [], close: [], base: [], cap: [], open: [] },
   };
   for (const it of items) {
     const m = String(it.mrktCtg ?? "");
@@ -29,6 +29,8 @@ function build(items: Item[]): { KOSPI: DaySnap; KOSDAQ: DaySnap } {
     a.close.push(close > 0 ? close : NaN);
     a.base.push(close > 0 && Number.isFinite(vs) && close - vs > 0 ? close - vs : NaN);
     a.cap.push(Number(it.mrktTotAmt));
+    const o = Number(it.mkp);
+    a.open.push(o > 0 ? o : NaN);
   }
   const snap = (a: (typeof acc)["KOSPI"]): DaySnap => ({
     code: a.code,
@@ -36,6 +38,7 @@ function build(items: Item[]): { KOSPI: DaySnap; KOSDAQ: DaySnap } {
     close: Float64Array.from(a.close),
     base: Float64Array.from(a.base),
     cap: Float64Array.from(a.cap),
+    open: Float64Array.from(a.open),
   });
   return { KOSPI: snap(acc.KOSPI), KOSDAQ: snap(acc.KOSDAQ) };
 }
@@ -53,14 +56,14 @@ async function pace() {
 const inflight = new Map<string, Promise<{ KOSPI: DaySnap; KOSDAQ: DaySnap } | "empty">>();
 
 // Compact form for the persistent store (NaN -> null).
-type Packed = { c: string[]; n: string[]; cl: (number | null)[]; b: (number | null)[]; cp: (number | null)[] };
+type Packed = { c: string[]; n: string[]; cl: (number | null)[]; b: (number | null)[]; cp: (number | null)[]; o?: (number | null)[] };
 const pack = (d: DaySnap): Packed => {
   const a = (x: Float64Array) => Array.from(x, (v) => (Number.isFinite(v) ? v : null));
-  return { c: d.code, n: d.name, cl: a(d.close), b: a(d.base), cp: a(d.cap) };
+  return { c: d.code, n: d.name, cl: a(d.close), b: a(d.base), cp: a(d.cap), ...(d.open ? { o: a(d.open) } : {}) };
 };
 const unpack = (p: Packed): DaySnap => {
   const a = (x: (number | null)[]) => Float64Array.from(x, (v) => (v === null ? NaN : v));
-  return { code: p.c, name: p.n, close: a(p.cl), base: a(p.b), cap: a(p.cp) };
+  return { code: p.c, name: p.n, close: a(p.cl), base: a(p.b), cap: a(p.cp), ...(p.o ? { open: a(p.o) } : {}) };
 };
 
 // Both markets of one day in one call. "empty" = no rows that day (holiday, or not yet published).
@@ -70,7 +73,7 @@ export function fscDay(key: string, date: string): Promise<{ KOSPI: DaySnap; KOS
   let p = inflight.get(date);
   if (p) return p;
   p = (async () => {
-    const bucketName = `fsc/${date.slice(0, 6)}`;
+    const bucketName = `fsc2/${date.slice(0, 6)}`; // fsc2: with opening prices
     const stored = await storeGet<{ K: Packed; Q: Packed } | "empty">(bucketName, date);
     if (stored) {
       const v = stored === "empty" ? ("empty" as const) : { KOSPI: unpack(stored.K), KOSDAQ: unpack(stored.Q) };

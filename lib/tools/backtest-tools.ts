@@ -49,6 +49,7 @@ export function registerBacktestTools(server: McpServer) {
         sector_test: z.boolean().default(false).describe("Also compare sector definitions (DART industry code vs clusters of stocks that move together) and sector signals: sector 3-month relative strength score (top quarter of sectors +5, bottom quarter -5), sector below its 60-day average -10, and index-aware caps (name cap max(20%, 0.8 × its universe cap weight), sector cap max(30%, 0.8 × sector weight)), alone and combined"),
         sector_score: z.boolean().default(true).describe("Base run adds the DART-industry sector momentum score (3 months, top/bottom quarter of sectors ±5) as the live fund does from January 2027; false = the earlier rules without it"),
         valuation_test: z.boolean().default(false).describe("Also compare valuation scores on top of the base run: PER (market cap ÷ trailing net income) or PBR rank among eligible stocks or within the DART industry; cheapest share +points, most expensive share -points"),
+        exec_test: z.boolean().default(false).describe("Also compare execution prices: rebalance at the prior close (current), at the rebalance day's opening price, and opening price for every sell too (stops, disclosure exits and the NAV rule decided at a close sell at the next day's open)"),
         sector_mom_test: z.boolean().default(false).describe("Also test the DART-industry sector momentum score over lookback 1/3/6 months × top/bottom share 1/4 or 1/3 × points ±3/±5/±10 (the base run has no sector score)"),
         core_test: z.boolean().default(false).describe("Also compare core-satellite: a share of the fund (0/30/50/70%) held in a KOSPI index fund (proxy: KOSPI price index, no dividends, 0.05% cost on rebalanced amount), the rest in the quality fund, sleeves reset to target on the first trading day of each month"),
         prelim_test: z.boolean().default(false).describe("Also read preliminary earnings filings (영업(잠정)실적) and compare: off / faster TTM financials / operating-profit momentum score / both. Takes longer: give event_budget_sec 150-180"),
@@ -60,7 +61,7 @@ export function registerBacktestTools(server: McpServer) {
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test, core_test, sector_test, sector_mom_test, sector_score, valuation_test }) => {
+    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test, core_test, sector_test, sector_mom_test, sector_score, valuation_test, exec_test }) => {
       try {
         resetStoreStats();
         storeForget();
@@ -135,6 +136,26 @@ export function registerBacktestTools(server: McpServer) {
           wtest = [
             `\n### 비중 방식 × 분산 규칙 (리밸런싱 ${rebalance}, 종목 손절 -15%, NAV 규칙 유지)`,
             mdTable(["비중", "분산", "수익률 %", "MDD %", "변동성 %", "샤프", "거래", "평균 편입 종목 수"], rows),
+          ];
+        }
+        let xtest: string[] = [];
+        if (exec_test) {
+          const rows: (string | number)[][] = [];
+          let fills = "";
+          for (const [label, ex] of [
+            ["리밸런싱 = 전일 종가 (기존)", "close"],
+            ["리밸런싱 = 당일 시가", "open"],
+            ["리밸런싱 + 손절·공시·NAV 매도 모두 시가", "openAll"],
+          ] as const) {
+            const r = ex === "close" ? base : runBacktest(input, { rebalance, sector: SEC, exec: ex });
+            const st = stats(r.nav.map((x) => x.nav));
+            rows.push([label, st.ret, st.mdd, st.vol, st.sharpe, r.trades.length]);
+            if (ex === "openAll" && r.openFills) fills = `시가 체결 ${r.openFills.used}회 · 시가 없음(전일 종가로 대신) ${r.openFills.missing}회`;
+          }
+          xtest = [
+            `\n### 체결 가격 비교 (리밸런싱 ${rebalance}, 손절 -15%${SEC ? ", 섹터 모멘텀 포함" : ""})`,
+            mdTable(["체결 방식", "수익률 %", "MDD %", "변동성 %", "샤프", "거래"], rows),
+            `시가는 공공데이터포털(mkp)·KRX(TDD_OPNPRC)의 당일 시가를 분할·무상증자 조정. 손절·공시·NAV 규칙은 종가로 판단하고, '모두 시가'에서는 다음 거래일 시가에 매도. ${fills}`,
           ];
         }
         let vtest: string[] = [];
@@ -302,6 +323,7 @@ export function registerBacktestTools(server: McpServer) {
         const sells = base.trades.filter((x) => x.side === "매도").reduce((a, x) => a + x.amount, 0);
         const buys = base.trades.filter((x) => x.side === "매수").reduce((a, x) => a + x.amount, 0);
         const avgNav = nav.reduce((a, x) => a + x.nav, 0) / nav.length;
+        out.push(...xtest);
         out.push(...vtest);
         out.push(...mtest);
         out.push(...stest);

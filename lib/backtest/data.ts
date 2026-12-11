@@ -62,6 +62,7 @@ async function krxDay(key: string, market: Market, date: string, emptyRetries = 
         close: new Float64Array(rows.length),
         base: new Float64Array(rows.length),
         cap: new Float64Array(rows.length),
+        open: new Float64Array(rows.length),
       };
       rows.forEach((r, i) => {
         const c = n(r.TDD_CLSPRC);
@@ -71,6 +72,8 @@ async function krxDay(key: string, market: Market, date: string, emptyRetries = 
         snap.close[i] = c > 0 ? c : NaN;
         snap.base[i] = c > 0 && Number.isFinite(f) ? c / (1 + f / 100) : NaN;
         snap.cap[i] = n(r.MKTCAP);
+        const o = n(r.TDD_OPNPRC);
+        snap.open![i] = o > 0 ? o : NaN;
       });
       snapCache.set(ck, snap);
       if (snapCache.size > 900) snapCache.delete(snapCache.keys().next().value as string);
@@ -447,9 +450,11 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
     const want = new Set(allCodes);
     const close: Record<string, (number | null)[]> = {};
     const base: Record<string, (number | null)[]> = {};
+    const open: Record<string, (number | null)[]> = {};
     for (const c of allCodes) {
       close[c] = new Array(dates.length).fill(null);
       base[c] = new Array(dates.length).fill(null);
+      open[c] = new Array(dates.length).fill(null);
     }
     dates.forEach((d, di) => {
       for (const s of byDay.get(d)!) {
@@ -458,16 +463,19 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
           if (!want.has(c)) continue;
           if (Number.isFinite(s.close[i])) close[c][di] = s.close[i];
           if (Number.isFinite(s.base[i])) base[c][di] = s.base[i];
+          if (s.open && Number.isFinite(s.open[i]) && s.open[i] > 0) open[c][di] = s.open[i];
         }
       }
     });
     // Split / bonus-issue adjustment: on an ex-date KRX measures the day's change
     // from an adjusted reference price, so base/previous close gives the factor.
     const px: Record<string, (number | null)[]> = {};
+    const po: Record<string, (number | null)[]> = {};
     const corporateActions: BuildReport["corporateActions"] = [];
     for (const c of allCodes) {
       const cl = close[c];
       const adj: (number | null)[] = new Array(dates.length).fill(null);
+      const adjO: (number | null)[] = new Array(dates.length).fill(null);
       let factor = 1;
       let next: number | null = null; // index of the next later trading day with a price
       for (let t = dates.length - 1; t >= 0; t--) {
@@ -481,12 +489,14 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
           }
         }
         adj[t] = (cl[t] as number) * factor;
+        if (open[c][t] !== null) adjO[t] = (open[c][t] as number) * factor;
         next = t;
       }
       px[c] = adj;
+      po[c] = adjO;
     }
     lap("prices", t1);
-    return { dates, px, corporateActions };
+    return { dates, px, po, corporateActions };
 
 };
   const dartStage = async () => {
@@ -535,7 +545,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
     return { macro, kospi, hikes };
 };
   const [P, Dd, Mm] = await Promise.all([pricesStage(), dartStage(), macroStage()]);
-  const { dates, px, corporateActions } = P;
+  const { dates, px, po, corporateActions } = P;
   const { fin, sec, events, eventStats, prelims } = Dd;
   const { macro, kospi, hikes } = Mm;
   // Every day the KOSPI index traded must have KRX prices; otherwise the run would silently skip days.
@@ -556,6 +566,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
   const input: EngineInput = {
     dates,
     px,
+    po,
     stocks,
     universes,
     financials: fin.periods,

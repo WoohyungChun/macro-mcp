@@ -12,6 +12,7 @@ export interface DaySnap {
   close: Float64Array;
   base: Float64Array; // reference price the day's change is measured from (close - change)
   cap: Float64Array;
+  open?: Float64Array; // opening price (KRX TDD_OPNPRC, 공공데이터포털 mkp), when the source gives it
 }
 export interface MarcapYear {
   days: Map<string, DaySnap>; // key "KOSPI:20240102"
