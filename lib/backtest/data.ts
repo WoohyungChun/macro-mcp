@@ -423,7 +423,9 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
   lap("universe", t0);
 
   // 2)-4) prices, DART and macro are independent, so they run at the same time
-  const lookStart = shiftDays(o.start, -100);
+  // ~135 trading days back: 6-month sector momentum and 120-day clusters (공공데이터포털 prices start 2020-01-02)
+  const wantLook = shiftDays(o.start, -200);
+  const lookStart = keys.fsc && src !== "krx" && src !== "marcap" && wantLook < FSC_FIRST_DATE && o.start >= FSC_FIRST_DATE ? FSC_FIRST_DATE : wantLook;
   const pricesStage = async () => {
     // 2) prices for every weekday from the lookback start (holidays come back empty)
     const t1 = Date.now();

@@ -47,6 +47,7 @@ export function registerBacktestTools(server: McpServer) {
         price_source: z.enum(["auto", "fsc", "krx", "marcap"]).default("auto").describe("Daily prices: auto = 공공데이터포털 금융위원회_주식시세정보 (fsc_key in the connector URL; data from 2020-01-02) with KRX for days not yet published, or KRX only when there is no fsc_key; fsc / krx = that source only; marcap = the old GitHub dataset"),
         rebalance: z.enum(["week", "month", "quarter"]).default("month").describe("Rebalance frequency of the base run (the live fund uses month)"),
         sector_test: z.boolean().default(false).describe("Also compare sector definitions (DART industry code vs clusters of stocks that move together) and sector signals: sector 3-month relative strength score (top quarter of sectors +5, bottom quarter -5), sector below its 60-day average -10, and index-aware caps (name cap max(20%, 0.8 × its universe cap weight), sector cap max(30%, 0.8 × sector weight)), alone and combined"),
+        sector_mom_test: z.boolean().default(false).describe("Also test the DART-industry sector momentum score over lookback 1/3/6 months × top/bottom share 1/4 or 1/3 × points ±3/±5/±10 (the base run has no sector score)"),
         core_test: z.boolean().default(false).describe("Also compare core-satellite: a share of the fund (0/30/50/70%) held in a KOSPI index fund (proxy: KOSPI price index, no dividends, 0.05% cost on rebalanced amount), the rest in the quality fund, sleeves reset to target on the first trading day of each month"),
         prelim_test: z.boolean().default(false).describe("Also read preliminary earnings filings (영업(잠정)실적) and compare: off / faster TTM financials / operating-profit momentum score / both. Takes longer: give event_budget_sec 150-180"),
         weighting_test: z.boolean().default(false).describe("Also compare weighting (inverse volatility / equal / score) × diversification (correlation filter / max 2 names per sector / both), using the base run's rebalance and the -15% stop"),
@@ -57,7 +58,7 @@ export function registerBacktestTools(server: McpServer) {
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test, core_test, sector_test }) => {
+    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test, core_test, sector_test, sector_mom_test }) => {
       try {
         resetStoreStats();
         storeForget();
@@ -131,6 +132,23 @@ export function registerBacktestTools(server: McpServer) {
           wtest = [
             `\n### 비중 방식 × 분산 규칙 (리밸런싱 ${rebalance}, 종목 손절 -15%, NAV 규칙 유지)`,
             mdTable(["비중", "분산", "수익률 %", "MDD %", "변동성 %", "샤프", "거래", "평균 편입 종목 수"], rows),
+          ];
+        }
+        let mtest: string[] = [];
+        if (sector_mom_test) {
+          const bs = stats(base.nav.map((x) => x.nav));
+          const rows: (string | number)[][] = [["섹터 점수 없음 (현재)", "-", "-", bs.ret, bs.mdd, bs.sharpe, base.trades.length]];
+          for (const [ml, md] of [["1개월", 21], ["3개월", 63], ["6개월", 126]] as const)
+            for (const [fl, fr] of [["1/4", 0.25], ["1/3", 1 / 3]] as const)
+              for (const pts of [3, 5, 10]) {
+                const r = runBacktest(input, { rebalance, sector: { source: "dart", mom: true, momDays: md, momFrac: fr, momPts: pts } });
+                const st = stats(r.nav.map((x) => x.nav));
+                rows.push([ml, fl, `±${pts}`, st.ret, st.mdd, st.sharpe, r.trades.length]);
+              }
+          mtest = [
+            `\n### DART 업종 모멘텀 민감도 (리밸런싱 ${rebalance}, 손절 -15%)`,
+            mdTable(["기간", "상위·하위", "점수", "수익률 %", "MDD %", "샤프", "거래"], rows),
+            `기간 = 섹터 수익률을 재는 기간(마지막 1주 제외). 상위·하위 = 섹터 순위에서 가점/감점을 주는 비율. 섹터 지수는 유니버스 시가총액 가중, 3종목 이상 섹터만.`,
           ];
         }
         let stest: string[] = [];
@@ -256,6 +274,7 @@ export function registerBacktestTools(server: McpServer) {
         const sells = base.trades.filter((x) => x.side === "매도").reduce((a, x) => a + x.amount, 0);
         const buys = base.trades.filter((x) => x.side === "매수").reduce((a, x) => a + x.amount, 0);
         const avgNav = nav.reduce((a, x) => a + x.nav, 0) / nav.length;
+        out.push(...mtest);
         out.push(...stest);
         out.push(...ctest);
         out.push(...ptest);

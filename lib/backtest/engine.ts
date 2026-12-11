@@ -81,7 +81,7 @@ export interface EngineOptions {
   diversify?: "corr" | "sector2" | "both";
   prelimFin?: boolean; // apply preliminary earnings to trailing-12-month income before the periodic report
   prelimScore?: boolean; // score operating-profit momentum from preliminary earnings // correlation ≥0.85 filter (default), at most 2 names per sector, or both
-  sector?: { mom?: boolean; trend?: boolean; caps?: boolean; source?: "dart" | "cluster" }; // source: DART industry code (default) or groups of stocks that move together (120-day residual-return correlation, rebuilt at every rebalance); also used for the 30% sector cap // sector signals: 3-month relative strength score, 60-day sector trend penalty, index-aware name/sector caps
+  sector?: { mom?: boolean; trend?: boolean; caps?: boolean; source?: "dart" | "cluster"; momDays?: number; momFrac?: number; momPts?: number }; // source: DART industry code (default) or groups of stocks that move together (120-day residual-return correlation, rebuilt at every rebalance); also used for the 30% sector cap // sector signals: 3-month relative strength score, 60-day sector trend penalty, index-aware name/sector caps
   capital?: number;
 }
 
@@ -432,7 +432,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
     if (hit) return hit;
     const u = [...input.universes].filter((x) => x.from <= dec).pop() ?? input.universes[0];
     const caps = u.caps ?? {};
-    const L = 63, S = 5, T = 60;
+    const L = opts.sector?.momDays ?? 63, S = 5, T = 60;
     const members: Record<string, string[]> = {};
     let capTot = 0;
     for (const c of u.codes) {
@@ -450,6 +450,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
     for (const [sec, cs] of Object.entries(members)) {
       secW[sec] = cs.reduce((a, c) => a + caps[c], 0) / (capTot || 1);
       const live = cs.filter((c) => ok(c, j) && ok(c, j - L) && ok(c, j - S) && ok(c, j - T));
+      if (j - L < 0) continue;
       if (live.length < 3) continue;
       const cw = live.reduce((a, c) => a + caps[c], 0);
       mom[sec] = live.reduce((a, c) => a + caps[c] * (px[c]![j - S]! / px[c]![j - L]!), 0) / cw - 1;
@@ -471,12 +472,13 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
       if (n && last < sum / n) down.push(sec);
     }
     const ranked = Object.keys(mom).sort((a, b) => mom[b] - mom[a]);
-    const q = Math.max(1, Math.floor(ranked.length / 4));
+    const q = Math.max(1, Math.floor(ranked.length * (opts.sector?.momFrac ?? 0.25)));
+    const mp = opts.sector?.momPts ?? 5;
     const top = ranked.slice(0, q), bottom = ranked.slice(-q);
     const score: Record<string, number> = {};
     for (const sec of Object.keys(members)) {
       let v = 0;
-      if (opts.sector?.mom) v += top.includes(sec) ? 5 : bottom.includes(sec) ? -5 : 0;
+      if (opts.sector?.mom) v += top.includes(sec) ? mp : bottom.includes(sec) ? -mp : 0;
       if (opts.sector?.trend && down.includes(sec)) v -= 10;
       score[sec] = v;
     }
