@@ -26,7 +26,9 @@ export interface BizEntry {
   d: string; // filing date
   t: string; // extract ("" when the section could not be read)
   s?: "nosec" | "fail"; // why t is empty or a fallback
+  v?: number; // extraction version (entries of older versions are read again)
 }
+export const BIZ_VERSION = 2;
 
 const listMem = new Map<string, Promise<Map<string, AnnualFiling>>>();
 // Earliest annual report for fiscal year fy of every KOSPI / KOSDAQ company (corp code -> filing).
@@ -83,17 +85,23 @@ export function businessSection(xmlFiles: Record<string, Uint8Array>, rcept: str
       .replace(/&lt;/g, "<")
       .replace(/&gt;/g, ">")
       .replace(/\s+/g, " ");
-  const START = /(?:II|Ⅱ)\s*\.\s*사\s*업\s*의\s*내\s*용/;
-  const END = /(?:III|Ⅲ)\s*\.\s*재\s*무\s*에\s*관\s*한\s*사\s*항/;
+  const START = /(?:II|Ⅱ)\s*\.\s*사\s*업\s*의\s*내\s*용/g;
   let fallback = "";
   for (const n of order) {
     const t = plain(xmlFiles[n]);
-    const m = START.exec(t);
-    if (m) {
-      const rest = t.slice(m.index);
-      const e = END.exec(rest);
-      return { text: (e ? rest.slice(0, e.index) : rest).slice(0, EXTRACT_CHARS).trim(), found: true };
+    // the heading itself, not a cross-reference such as "'Ⅱ.사업의 내용'을 참조": the real one is followed by "사업의 개요"
+    let best = -1, loose = -1;
+    for (const m of t.matchAll(START)) {
+      const after = t.slice(m.index! + m[0].length, m.index! + m[0].length + 120);
+      if (/^\s*['’"」』)]|^\s*(?:을|를|의|에|과|및|참조)/.test(after)) continue; // cross-reference
+      if (/사\s*업\s*의\s*개\s*요/.test(after)) {
+        best = m.index!;
+        break;
+      }
+      if (loose < 0) loose = m.index!;
     }
+    const at = best >= 0 ? best : loose;
+    if (at >= 0) return { text: t.slice(at, at + EXTRACT_CHARS).trim(), found: true };
     if (!fallback && n === main) {
       const k = t.search(/사업의\s*개요/);
       if (k >= 0) fallback = t.slice(k, k + EXTRACT_CHARS).trim();
@@ -110,14 +118,14 @@ async function fetchExtract(key: string, f: AnnualFiling): Promise<BizEntry> {
     if (buf[0] !== 0x50 || buf[1] !== 0x4b) {
       const head = new TextDecoder().decode(buf.subarray(0, 300));
       if (/020|한도/.test(head)) throw new Error("DART 요청 한도 초과(020)");
-      return { r: f.rcept, d: f.date, t: "", s: "fail" };
+      return { r: f.rcept, d: f.date, t: "", s: "fail", v: BIZ_VERSION };
     }
     const files = unzipSync(buf, { filter: (fl) => /\.xml$/i.test(fl.name) });
     const { text, found } = businessSection(files, f.rcept);
-    return { r: f.rcept, d: f.date, t: text, ...(found ? {} : { s: "nosec" as const }) };
+    return { r: f.rcept, d: f.date, t: text, v: BIZ_VERSION, ...(found ? {} : { s: "nosec" as const }) };
   } catch (e) {
     if (e instanceof Error && e.message.includes("020")) throw e;
-    return { r: f.rcept, d: f.date, t: "", s: "fail" };
+    return { r: f.rcept, d: f.date, t: "", s: "fail", v: BIZ_VERSION };
   }
 }
 
@@ -153,7 +161,7 @@ export async function bizExtracts(
       continue;
     }
     const hit = await storeGet<BizEntry>(bucket, c);
-    if (hit && hit.r === f.rcept && !(retryFailed && hit.s === "fail")) {
+    if (hit && hit.r === f.rcept && hit.v === BIZ_VERSION && !(retryFailed && hit.s === "fail")) {
       entries.set(c, hit);
       report.stored++;
       continue;
