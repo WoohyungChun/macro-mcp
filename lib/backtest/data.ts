@@ -4,6 +4,7 @@
 //   DART: corp codes, annual financials, industry codes, material-event filings
 //   FRED / ECOS: weekly US rates and spreads, KOSPI index, Korean base rate
 import { ecosSearch } from "@/lib/ecos";
+import { assignKrics, isKrics, kricsAsOf, kricsLabel, KRICS_START, type KricsAssignReport, type KricsSnap } from "./krics";
 import { fredObservations } from "@/lib/fred";
 import { mapLimit } from "@/lib/krx";
 import type { EngineInput, Financials, MacroWeek, StockInfo } from "./engine";
@@ -391,7 +392,7 @@ const KSIC: Record<string, string> = {
   "641": "은행", "651": "보험", "661": "금융지원", "105": "유가공", "107": "기타 식품", "108": "사료", "112": "담배",
   "110": "음료", "204A": "화장품", "120": "담배", "192": "석유정제", "191": "코크스", "239": "비금속광물",
 };
-export const sectorLabel = (s: string) => KSIC[s] ?? `업종 ${s}`;
+export const sectorLabel = (s: string) => (isKrics(s) ? kricsLabel(s) : KSIC[s] ?? `업종 ${s}`);
 
 // Holding companies are left out before scoring (POSCO홀딩스 stays, as in earlier runs).
 const HOLDCO = new Set([
@@ -415,6 +416,7 @@ export interface BuildOptions {
   eventBudgetMs?: number;
   priceSource?: PriceSource;
   prelim?: boolean; // also read preliminary earnings filings
+  krics?: boolean; // also give every stock its KRX industry group (KRICS) from the KRX index site
 }
 export interface BuildReport {
   timings: Record<string, number>;
@@ -425,6 +427,7 @@ export interface BuildReport {
   filings: number;
   eventStats: EventStats;
   hikes: string[];
+  krics?: KricsAssignReport;
 }
 
 export async function buildInput(keys: { krx: string; dart: string; ecos: string; fred: string; fsc?: string }, o: BuildOptions) {
@@ -598,7 +601,16 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
     lap("macro", t3);
     return { macro, kospi, hikes };
 };
-  const [P, Dd, Mm] = await Promise.all([pricesStage(), dartStage(), macroStage()]);
+  const kricsStage = async () => {
+    // 5) KRICS membership: on the last day and on each universe date (earlier dates use the first published day)
+    if (!o.krics) return [] as KricsSnap[];
+    const t4 = Date.now();
+    const want = [...new Set([o.end, ...o.universeDates].map((d) => (d < KRICS_START ? KRICS_START : d)))];
+    const snaps = await Promise.all(want.map((d) => kricsAsOf(d)));
+    lap("krics", t4);
+    return snaps;
+  };
+  const [P, Dd, Mm, Ks] = await Promise.all([pricesStage(), dartStage(), macroStage(), kricsStage()]);
   const { dates, px, po, corporateActions } = P;
   const { fin, sec, events, eventStats, prelims } = Dd;
   const { macro, kospi, hikes } = Mm;
@@ -610,6 +622,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
       `KRX가 거래일 ${missingDays.length}일의 시세를 비워 보냈습니다(${missingDays.slice(0, 8).join(", ")}${missingDays.length > 8 ? " …" : ""}). KRX 쪽 일시 장애로 보입니다. 잠시 뒤 다시 실행하세요.`
     );
   for (const c of allCodes) stocks[c].sector = sec[c] ?? "?";
+  const kricsReport = o.krics ? assignKrics(stocks, Ks) : undefined;
   timings.total = Math.round((Date.now() - t0) / 100) / 10;
   timings.dart_calls = dartCalls;
   timings.fsc_days = srcCount.fsc;
@@ -644,6 +657,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
     filings: events.length,
     eventStats,
     hikes,
+    ...(kricsReport ? { krics: kricsReport } : {}),
   };
   return { input, report };
 }

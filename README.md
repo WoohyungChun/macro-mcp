@@ -29,6 +29,8 @@ https://<your-project>.vercel.app/api/mcp?ecos_key=ECOS_KEY&fred_key=FRED_KEY&kr
 | `krx_market_snapshot` | 코스피·코스닥 상승률/하락률/거래대금/시총 순위 |
 | `fund_backtest` | 퀄리티 롱온리 펀드 백테스트를 서버에서 계산 (KOSPI 상위 200 + KOSDAQ 상위 150 시총 근사, 1~4분 소요, 모의) |
 | `dart_events` | 기간 내 KOSPI·KOSDAQ 전체 공시를 받아 제외·점수·참고로 분류 (백테스트와 같은 규칙) |
+| `sector_momentum` | 섹터 모멘텀 점수 (DART 업종 기본, `scheme=krics`로 KRICS 산업그룹 비교) |
+| `krics_sectors` | KRX 증시전용 산업분류(KRICS) 조회: 종목별 섹터·산업그룹, 그룹별 종목, 그룹 크기 (키 불필요, 2025-01-02 이후) |
 | `macro_key_status` | 키 연결 확인 |
 
 구조는 procpalee/OpenDART-MCP-Server(MIT)의 Next.js + mcp-handler 방식을 따랐습니다.
@@ -37,3 +39,11 @@ https://<your-project>.vercel.app/api/mcp?ecos_key=ECOS_KEY&fred_key=FRED_KEY&kr
 
 ## 백테스트 시세 출처
 `fund_backtest`는 커넥터 URL에 `fsc_key`(공공데이터포털 '금융위원회_주식시세정보' Encoding 인증키)가 있으면 2020-01-02 이후 시세를 그 API에서 하루 1번 호출로 받고, 아직 공개되지 않은 최근 날짜와 키가 없을 때만 KRX API를 씁니다. `price_source`로 `fsc` 또는 `krx`만 쓰도록 바꿀 수 있습니다.
+
+
+## KRICS 산업분류
+`krics_sectors`, `sector_momentum`(scheme=krics), `fund_picks`(sector_scheme=krics), `fund_backtest`(sector_scheme=krics, krics_test)는
+KRX 지수 홈페이지의 KRICS 산업분류 > 산업별 종목현황 화면이 쓰는 공개 조회(OTP 발급 후 조회, 로그인·키 불필요)로
+24개 산업그룹의 종목 목록을 받습니다. 한 날짜에 48번 요청하므로 인스턴스 메모리와 Vercel Blob(설정된 경우)에 저장해 다시 씁니다.
+KRX가 화면 구조를 바꾸면 이 조회가 실패할 수 있고, 그때 KSIC 기본 규칙은 영향을 받지 않습니다.
+백테스트는 종료일과 유니버스 기준일의 분류를 쓰며(2025-01-02 이전 날짜는 2025-01-02 분류), 목록에 없는 종목은 같은 KSIC 업종의 다수 KRICS 그룹으로 정합니다.

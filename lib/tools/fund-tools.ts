@@ -6,6 +6,42 @@ import { mapLimit } from "@/lib/krx";
 import { runBacktest } from "@/lib/backtest/engine";
 import { buildInput, daySnap, sectorLabel, shiftDays, weekdays } from "@/lib/backtest/data";
 import { resetStoreStats, storeFlush, storeForget } from "@/lib/backtest/store";
+import { kricsLabel } from "@/lib/backtest/krics";
+
+// Groups of target names whose 60-day daily returns correlate at or above `th` (linked pairs, union-find).
+// Reported only: the trading rule is the 0.85 pairwise filter inside the engine.
+function corrClusters(px: Record<string, (number | null)[]>, j: number, codes: string[], th = 0.6, n = 60) {
+  const ret = (c: string) => {
+    const a = px[c] ?? [];
+    const r: (number | null)[] = [];
+    for (let t = j - n + 1; t <= j; t++) {
+      const p0 = a[t - 1], p1 = a[t];
+      r.push(p0 && p1 ? p1 / p0 - 1 : null);
+    }
+    return r;
+  };
+  const R = Object.fromEntries(codes.map((c) => [c, ret(c)]));
+  const corr = (x: (number | null)[], y: (number | null)[]) => {
+    const xs: number[] = [], ys: number[] = [];
+    for (let k = 0; k < x.length; k++) if (x[k] !== null && y[k] !== null) { xs.push(x[k]!); ys.push(y[k]!); }
+    if (xs.length < 40) return NaN;
+    const mx = xs.reduce((a, b) => a + b, 0) / xs.length, my = ys.reduce((a, b) => a + b, 0) / ys.length;
+    let sxy = 0, sxx = 0, syy = 0;
+    for (let k = 0; k < xs.length; k++) { sxy += (xs[k] - mx) * (ys[k] - my); sxx += (xs[k] - mx) ** 2; syy += (ys[k] - my) ** 2; }
+    return sxx && syy ? sxy / Math.sqrt(sxx * syy) : NaN;
+  };
+  const parent = Object.fromEntries(codes.map((c) => [c, c]));
+  const find = (c: string): string => (parent[c] === c ? c : (parent[c] = find(parent[c])));
+  const pairs: [string, string, number][] = [];
+  for (let a = 0; a < codes.length; a++)
+    for (let b = a + 1; b < codes.length; b++) {
+      const r = corr(R[codes[a]], R[codes[b]]);
+      if (r >= th) { pairs.push([codes[a], codes[b], r]); parent[find(codes[a])] = find(codes[b]); }
+    }
+  const groups: Record<string, string[]> = {};
+  for (const c of codes) (groups[find(c)] ??= []).push(c);
+  return Object.values(groups).filter((g) => g.length > 1).map((g) => ({ codes: g, pairs: pairs.filter(([x, y]) => g.includes(x) && g.includes(y)) }));
+}
 
 const ymd = z.string().regex(/^\d{8}$/);
 const code6 = z.string().regex(/^[0-9A-Z]{6}$/);
@@ -60,6 +96,7 @@ export function registerFundTools(server: McpServer) {
         "universe = top 200 KOSPI + top 150 KOSDAQ common stocks by market cap on the latest universe date (first trading day of January, or the last trading day on or before June 30),",
         "quality from the latest periodic report after its legal filing deadline, 60-day trend, 90-day disclosure events, blocking disclosures, price-pinned filter,",
         "DART sector momentum (3 months, top/bottom quarter ±5), total ≥45, up to 10 names, correlation ≥0.85 skipped (computed across all candidates),",
+        "(sector_scheme=krics uses KRX industry groups (KRICS level 2) instead of KSIC for the sector score and the 30% sector cap — for comparison; the live fund's rule is ksic),",
         "inverse 20-day volatility weights with 20% name / 30% sector caps, macro exposure 90/75/55%.",
         "Uses the latest close published before the decision date. Returns target weights to trade at the rebalance day's open.",
         "Needs krx_key, dart_key, ecos_key and fred_key (fsc_key recommended). Takes 1-3 minutes. Paper trading only.",
@@ -70,10 +107,11 @@ export function registerFundTools(server: McpServer) {
         skip: z.array(code6).max(30).optional().describe("Codes not to buy this time (sold by the stop or a blocking disclosure since the last rebalance)"),
         half_exposure: z.boolean().default(false).describe("The NAV -10% rule fired since the last rebalance: use half the equity target (only if that rule is adopted)"),
         event_budget_sec: z.number().int().min(10).max(150).default(80).describe("Seconds allowed for reading supply-contract filings"),
+        sector_scheme: z.enum(["ksic", "krics"]).default("ksic").describe("Sector definition for the sector score and 30% cap: ksic = DART industry code (the live fund's rule), krics = KRX industry group"),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ date, holdings, skip, half_exposure, event_budget_sec }) => {
+    async ({ date, holdings, skip, half_exposure, event_budget_sec, sector_scheme }) => {
       try {
         resetStoreStats();
         storeForget();
@@ -97,10 +135,11 @@ export function registerFundTools(server: McpServer) {
           kosdaqN: 150,
           eventBudgetMs: event_budget_sec * 1000,
           priceSource: "auto",
+          krics: sector_scheme === "krics",
         });
         const r = runBacktest(input, {
           rebalance: "month",
-          sector: { source: "dart", mom: true },
+          sector: { source: sector_scheme === "krics" ? "krics" : "dart", mom: true },
           decideAt: dec,
           skip: skip ?? [],
           halfExposure: half_exposure,
@@ -111,16 +150,43 @@ export function registerFundTools(server: McpServer) {
         const close = (c: string) => input.px[c]?.[j] ?? null;
         const nm = (c: string) => input.stocks[c]?.name ?? c;
         const out: string[] = [];
-        out.push(`## 펀드 1호 리밸런싱 선정 (결정일 ${dec}, 기준 종가 ${live.basedOn}, 유니버스 기준일 ${U})`);
+        out.push(`## 펀드 1호 리밸런싱 선정 (결정일 ${dec}, 기준 종가 ${live.basedOn}, 유니버스 기준일 ${U}${sector_scheme === "krics" ? ", 섹터 정의 KRICS 산업그룹 — 비교용" : ""})`);
         out.push(`주식 목표 비중 ${Math.round(d.exposure * 100)}% · 매크로 신호: ${d.signals.length ? d.signals.join(", ") : "없음"} · 적격 ${d.eligible}종목 · 체결: ${dec} 시가 (2%p 미만 차이는 매매하지 않음)`);
         out.push(`\n### 목표 포트폴리오`);
         out.push(
           mdTable(
-            ["종목", "코드", "업종", "퀄리티", "추세", "공시", "섹터", "총점", "20일 변동성 %", "목표 비중 %", `${live.basedOn} 종가`],
+            ["종목", "코드", sector_scheme === "krics" ? "KRICS 산업그룹" : "업종", "퀄리티", "추세", "공시", "섹터", "총점", "20일 변동성 %", "목표 비중 %", `${live.basedOn} 종가`],
             d.picks.map((p) => [p.name, p.code, sectorLabel(live.sectorOf[p.code] ?? "?"), p.q, p.trend, p.event, p.sec ?? 0, p.total, live.vol20[p.code] ?? "-", p.w ?? 0, close(p.code) !== null ? won(close(p.code)!) : "-"])
           )
         );
         out.push(`\n\`\`\`csv\ncode,name,sector,weight_pct,close\n${d.picks.map((p) => [p.code, p.name, sectorLabel(live.sectorOf[p.code] ?? "?"), p.w ?? 0, close(p.code) ?? ""].join(",")).join("\n")}\n\`\`\``);
+        // concentration: target weight by sector, and groups of names that move together
+        const bySec: Record<string, number> = {};
+        for (const p of d.picks) bySec[live.sectorOf[p.code] ?? "?"] = (bySec[live.sectorOf[p.code] ?? "?"] ?? 0) + (p.w ?? 0);
+        out.push(`\n### ${sector_scheme === "krics" ? "KRICS 산업그룹" : "업종"}별 목표 비중 (한도 30%)`);
+        out.push(
+          mdTable(
+            [sector_scheme === "krics" ? "산업그룹" : "업종", "종목", "합계 %", "주식 부분 대비 %"],
+            Object.entries(bySec)
+              .sort((a, b) => b[1] - a[1])
+              .map(([sec, w]) => [sector_scheme === "krics" ? kricsLabel(sec, true) : sectorLabel(sec), d.picks.filter((p) => (live.sectorOf[p.code] ?? "?") === sec).map((p) => p.name).join(", "), Math.round(w * 10) / 10, d.exposure ? Math.round((w / (d.exposure * 100)) * 1000) / 10 : "-"])
+          )
+        );
+        const cl = corrClusters(input.px, j, d.picks.map((p) => p.code));
+        if (cl.length) {
+          out.push(`\n### 같이 움직이는 묶음 (60일 일간수익률 상관 0.6 이상으로 이어진 종목, 참고용)`);
+          out.push(
+            mdTable(
+              ["묶음", "합계 목표 비중 %", "상관 0.6 이상 쌍"],
+              cl.map((g) => [g.codes.map(nm).join(", "), Math.round(g.codes.reduce((a, c) => a + (d.picks.find((p) => p.code === c)?.w ?? 0), 0) * 10) / 10, g.pairs.map(([a, b, r]) => `${nm(a)}–${nm(b)} ${Math.round(r * 100) / 100}`).join(" · ")])
+            )
+          );
+        } else out.push(`\n같이 움직이는 묶음: 60일 상관 0.6 이상인 종목 쌍이 없습니다.`);
+        if (report.krics) {
+          const k = report.krics;
+          if (k.mapped.length || k.unknown.length)
+            out.push(`KRICS ${k.asOf.join("·")} 분류 · 목록에 없어 KSIC 대응표로 정한 종목 ${k.mapped.length}개${k.unknown.length ? ` · 미분류 ${k.unknown.length}개(${k.unknown.slice(0, 8).join(", ")})` : ""}`);
+        }
         if (holdings?.length) {
           const picked = new Set(d.picks.map((p) => p.code));
           out.push(`\n### 현재 보유종목`);
@@ -139,7 +205,7 @@ export function registerFundTools(server: McpServer) {
         if (d.nearMiss.length) out.push(`\n다음 순위: ${d.nearMiss.map((x) => `${x.name} ${x.total}`).join(" · ")}`);
         if (d.corrSkipped.length) out.push(`상관 0.85 이상으로 건너뜀: ${d.corrSkipped.map(([a, b]) => `${a}(${b})`).join(" · ")}`);
         if (d.blocked.length) out.push(`제외(공시·가격고정·재편입 금지): ${d.blocked.slice(0, 20).map(([a, b]) => `${a} — ${b}`).join(" · ")}${d.blocked.length > 20 ? ` 외 ${d.blocked.length - 20}` : ""}`);
-        if (d.sectors) out.push(`섹터 모멘텀 상위: ${d.sectors.top.map(sectorLabel).join(", ")} · 하위: ${d.sectors.bottom.map(sectorLabel).join(", ")}`);
+        if (d.sectors) out.push(`섹터 모멘텀 상위: ${d.sectors.top.map((x) => sectorLabel(x)).join(", ")} · 하위: ${d.sectors.bottom.map((x) => sectorLabel(x)).join(", ")}`);
         const q = r.quality.slice(-1)[0];
         if (q) out.push(`재무: ${q.label} (적격 ${q.eligible} / 제외 ${q.excluded})`);
         out.push(`소요 시간 ${report.timings.total}초 · 공시 ${report.filings}건 반영`);

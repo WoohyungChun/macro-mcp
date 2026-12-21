@@ -4,6 +4,7 @@ import { optionalFscKey, resolveDartKey, resolveEcosKey, resolveFredKey, resolve
 import { errorResult, mdTable, textResult } from "@/lib/http";
 import { attribution, runBacktest, stats, type EngineResult } from "@/lib/backtest/engine";
 import { buildInput, sectorLabel } from "@/lib/backtest/data";
+import { kricsLabel } from "@/lib/backtest/krics";
 import { scorecard, SCORE_ROWS } from "@/lib/backtest/metrics";
 import { runTrading } from "@/lib/backtest/trading";
 import { resetStoreStats, storeEnabled, storeFlush, storeForget, storeStats } from "@/lib/backtest/store";
@@ -32,7 +33,7 @@ export function registerBacktestTools(server: McpServer) {
         "5% holding report (general form) ±5 by direction, supply contract +5 (≥10% of revenue) / +10 (≥30%), contract cancelled -10);",
         "blocking disclosures (tender offer by another party, delisting/listing review, administrative issue, audit opinion, default/rehabilitation, trading halt for 5 days or until lifted; share exchanges are reference only) exclude the name and sell a holding at the next day's open;",
         "annualized 20-day volatility under 5% (price pinned) is left out; a holding whose prices end (delisted) is settled at its last price; + sector momentum score by default (DART industry, cap-weighted 3-month return from 63 to 5 trading days back, top quarter of sectors +5, bottom quarter -5); total ≥45, up to 10 names, skip correlation ≥0.85;",
-        "inverse 20-day volatility weights, 20% name cap, 30% sector cap (KSIC 3-digit from DART);",
+        "inverse 20-day volatility weights, 20% name cap, 30% sector cap (KSIC 3-digit from DART; sector_scheme=krics uses KRX industry groups instead, krics_test compares the two);",
         "macro signals set equity exposure 90/75/55%; -15% stop, NAV -10% halves every holding (stops, disclosure exits and the NAV rule are decided at a close and sold at the next day's open);",
         "rebalance on the first trading day of each month by default (week or quarter selectable) decided on the prior close and traded at the rebalance day's opening price, 2%p band; macro weekly data used only from Tuesday after the week ends (publication lag); costs 0.1%/0.2%.",
         "Needs krx_key, dart_key, ecos_key and fred_key in the connector URL. Takes 1–4 minutes. Paper trading only.",
@@ -55,6 +56,8 @@ export function registerBacktestTools(server: McpServer) {
         daily_csv: z.boolean().default(false).describe("Also output daily values (fund, earlier rules, KOSPI) as CSV, for joining several runs"),
         earn_test: z.boolean().default(false).describe("Also compare earnings-quality rules: one quarter over 50/60% of the last 4 quarters' operating profit -5/-10, latest quarter's operating profit below both the previous quarter and the same quarter a year earlier -5/-10, growth = median of the last 4 quarters' year-on-year growth, and combinations"),
         fix_test: z.boolean().default(false).describe("Also compare: no re-entry for one rebalance after a stop or disclosure sale, the NAV -10% rule also halving the next rebalance's equity target, and both"),
+        sector_scheme: z.enum(["ksic", "krics"]).default("ksic").describe("Sector definition of the base run and its variants (sector score and 30% cap): ksic = DART industry code, 3 digits (the live fund's rule); krics = KRX industry group (KRICS level 2, from the KRX index site; membership on the end date and each universe date, dates before 2025-01-02 use 2025-01-02, stocks missing from the lists get the KRICS group most of their KSIC code belongs to)"),
+        krics_test: z.boolean().default(false).describe("Also compare KSIC vs KRICS sector definitions: definition only (30% cap) and with the sector momentum score, plus how concentrated each run's picks were by its own sectors and by KRICS groups"),
         sector_mom_test: z.boolean().default(false).describe("Also test the DART-industry sector momentum score over lookback 1/3/6 months × top/bottom share 1/4 or 1/3 × points ±3/±5/±10 (the base run has no sector score)"),
         core_test: z.boolean().default(false).describe("Also compare core-satellite: a share of the fund (0/30/50/70%) held in a KOSPI index fund (proxy: KOSPI price index, no dividends, 0.05% cost on rebalanced amount), the rest in the quality fund, sleeves reset to target on the first trading day of each month"),
         prelim_test: z.boolean().default(false).describe("Also read preliminary earnings filings (영업(잠정)실적) and compare: off / faster TTM financials / operating-profit momentum score / both. Takes longer: give event_budget_sec 150-180"),
@@ -66,16 +69,17 @@ export function registerBacktestTools(server: McpServer) {
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test, core_test, sector_test, sector_mom_test, sector_score, valuation_test, exec_test, fix_test, earn_test, scorecard: wantScore, daily_csv }) => {
+    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test, core_test, sector_test, sector_mom_test, sector_score, sector_scheme, krics_test, valuation_test, exec_test, fix_test, earn_test, scorecard: wantScore, daily_csv }) => {
       try {
         resetStoreStats();
         storeForget();
         const keys = { krx: resolveKrxKey(), dart: resolveDartKey(), ecos: resolveEcosKey(), fred: resolveFredKey(), fsc: optionalFscKey() };
-        const { input, report } = await buildInput(keys, { start, end, universeDates: universe_dates, kospiN: kospi_n, kosdaqN: kosdaq_n, krxParallel: krx_parallel, eventBudgetMs: event_budget_sec * 1000, priceSource: price_source, prelim: prelim_test });
+        const { input, report } = await buildInput(keys, { start, end, universeDates: universe_dates, kospiN: kospi_n, kosdaqN: kosdaq_n, krxParallel: krx_parallel, eventBudgetMs: event_budget_sec * 1000, priceSource: price_source, prelim: prelim_test, krics: sector_scheme === "krics" || krics_test });
         const t = Date.now();
-        const SEC = sector_score ? ({ source: "dart", mom: true } as const) : undefined;
+        const SRC = sector_scheme === "krics" ? ("krics" as const) : ("dart" as const);
+        const SEC = sector_score ? ({ source: SRC, mom: true } as const) : SRC === "krics" ? ({ source: "krics" } as const) : undefined;
         const base = runBacktest(input, { rebalance, sector: SEC });
-        const runs: [string, EngineResult][] = [[SEC ? "규칙 그대로 (섹터 모멘텀 포함)" : "규칙 그대로 (섹터 점수 없음)", base]];
+        const runs: [string, EngineResult][] = [[`${sector_score ? "규칙 그대로 (섹터 모멘텀 포함)" : "규칙 그대로 (섹터 점수 없음)"}${SRC === "krics" ? " · KRICS 산업그룹" : ""}`, base]];
         if (variants) {
           runs.push(["손절·NAV규칙 끔", runBacktest(input, { rebalance, sector: SEC, noStop: true })]);
           runs.push(["상관필터 끔", runBacktest(input, { rebalance, sector: SEC, noCorr: true })]);
@@ -292,6 +296,46 @@ export function registerBacktestTools(server: McpServer) {
             ...(lastClu?.groups?.length ? [`\n주가 군집 (시가총액 큰 순, 3종목 이상):`, ...lastClu.groups.map((g) => `- ${g}`)] : []),
           ];
         }
+        let ktest: string[] = [];
+        if (krics_test) {
+          // concentration of a run's picks: largest single-sector weight (by its own definition and by KRICS), averaged over rebalances
+          const conc = (r: EngineResult, key: (c: string) => string) => {
+            if (!r.decisions.length) return { max: 0, n: 0 };
+            let mx = 0, nn = 0;
+            for (const dcs of r.decisions) {
+              const by: Record<string, number> = {};
+              for (const p of dcs.picks) by[key(p.code)] = (by[key(p.code)] ?? 0) + (p.w ?? 0);
+              mx += Math.max(0, ...Object.values(by));
+              nn += Object.keys(by).length;
+            }
+            return { max: Math.round((mx / r.decisions.length) * 10) / 10, n: Math.round((nn / r.decisions.length) * 10) / 10 };
+          };
+          const ks = (c: string) => input.stocks[c]?.krics ?? "?";
+          const ds = (c: string) => input.stocks[c]?.sector ?? "?";
+          const rows: (string | number)[][] = [];
+          let lastK: EngineResult["decisions"][number]["sectors"] | undefined;
+          for (const [lab, src] of [["KSIC (DART 업종)", "dart"], ["KRICS 산업그룹", "krics"]] as const)
+            for (const [setLab, mom] of [["정의만 (30% 한도)", false], ["+ 섹터 모멘텀", true]] as const) {
+              const r = runBacktest(input, { rebalance, sector: { source: src, mom } });
+              const st = stats(r.nav.map((x) => x.nav));
+              const own = conc(r, src === "krics" ? ks : ds), kr = conc(r, ks);
+              rows.push([lab, setLab, st.ret, st.mdd, st.vol, st.sharpe, r.trades.length, own.max, own.n, kr.max]);
+              if (src === "krics" && mom) lastK = r.decisions[r.decisions.length - 1]?.sectors;
+            }
+          const kr = report.krics;
+          ktest = [
+            `\n### 섹터 정의 비교: KSIC vs KRICS (리밸런싱 ${rebalance}, 손절 -15%)`,
+            mdTable(["섹터 정의", "설정", "수익률 %", "MDD %", "변동성 %", "샤프", "거래", "최대 섹터 비중 % (자기 정의)", "섹터 수", "최대 KRICS 그룹 비중 %"], rows),
+            `비중은 리밸런싱마다의 목표 비중(NAV 대비) 평균. KRICS 모멘텀 = 같은 규칙(3개월, 상위·하위 1/4 ±5, 3종목 이상 그룹)을 KRICS 2단계 24개 산업그룹에 적용.`,
+            ...(lastK ? [`마지막 리밸런싱 · KRICS — 강한: ${lastK.top.map((x) => kricsLabel(x)).join(", ") || "-"} / 약한: ${lastK.bottom.map((x) => kricsLabel(x)).join(", ") || "-"}`] : []),
+            ...(kr
+              ? [
+                  `KRICS 분류 기준일 ${kr.asOf.join(", ")} · 목록에서 찾은 종목 ${kr.direct} · KSIC 대응표로 정한 종목 ${kr.mapped.length} · 미분류 ${kr.unknown.length}${kr.unknown.length ? ` (${kr.unknown.slice(0, 10).join(", ")})` : ""}`,
+                  `KSIC→KRICS 대응이 갈리는 업종 (일치율 낮은 순): ${kr.concordance.filter((x) => x.n >= 3).slice(0, 8).map((x) => `${sectorLabel(x.ksic)}→${kricsLabel(x.group)} ${Math.round(x.share * 100)}%(${x.n})`).join(" · ") || "-"}`,
+                ]
+              : []),
+          ];
+        }
         let ctest: string[] = [];
         if (core_test) {
           const rows: (string | number)[][] = [];
@@ -430,6 +474,7 @@ export function registerBacktestTools(server: McpServer) {
         out.push(...vtest);
         out.push(...mtest);
         out.push(...stest);
+        out.push(...ktest);
         out.push(...ctest);
         out.push(...ptest);
         out.push(...wtest);
