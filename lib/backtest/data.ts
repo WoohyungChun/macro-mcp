@@ -639,7 +639,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
     const t5 = Date.now();
     const cmap = await corpCodes(keys.dart);
     const thd = themesWith(o.themePatch);
-    const y0 = +o.start.slice(0, 4) - 2, y1 = Math.min(+o.end.slice(0, 4) - 1, +new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 4) - 1);
+    const y0 = +o.start.slice(0, 4) - (o.start.slice(4) <= "0401" ? 2 : 1), y1 = Math.min(+o.end.slice(0, 4) - 1, +new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 4) - 1);
     const deadline = Date.now() + (o.themeBudgetMs ?? 60000);
     const reports: CollectReport[] = [];
     const byTheme: Record<string, number> = {};
