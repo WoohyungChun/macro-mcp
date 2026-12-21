@@ -9,6 +9,7 @@ export interface StockInfo {
   sector: string; // KSIC 3-digit from DART
   sector4?: string; // KSIC 4-digit from DART, "D4:<code>" (3-digit code when DART gives only 3)
   krics?: string; // KRX industry group, "K:<code>" (only when the input was built with krics)
+  themes?: { from: string; key: string | null }[]; // business theme "T:<id>" from each annual report, usable after its filing date `from` (sorted); null = no theme matched
 }
 
 export interface Financials {
@@ -88,7 +89,7 @@ export interface EngineOptions {
   diversify?: "corr" | "sector2" | "both";
   prelimFin?: boolean; // apply preliminary earnings to trailing-12-month income before the periodic report
   prelimScore?: boolean; // score operating-profit momentum from preliminary earnings // correlation ≥0.85 filter (default), at most 2 names per sector, or both
-  sector?: { mom?: boolean; trend?: boolean; caps?: boolean; source?: "dart" | "dart4" | "cluster" | "krics"; capSource?: "dart" | "dart4" | "krics"; momDays?: number; momFrac?: number; momPts?: number }; // source: DART industry code (default) or groups of stocks that move together (120-day residual-return correlation, rebuilt at every rebalance); also used for the 30% sector cap // sector signals: 3-month relative strength score, 60-day sector trend penalty, index-aware name/sector caps
+  sector?: { mom?: boolean; trend?: boolean; caps?: boolean; source?: "dart" | "dart4" | "cluster" | "krics" | "theme"; capSource?: "dart" | "dart4" | "krics" | "theme"; momDays?: number; momFrac?: number; momPts?: number }; // source: DART industry code (default) or groups of stocks that move together (120-day residual-return correlation, rebuilt at every rebalance); also used for the 30% sector cap // sector signals: 3-month relative strength score, 60-day sector trend penalty, index-aware name/sector caps
   value?: { metric: "per" | "pbr"; scope: "all" | "sector"; frac: number; pts: number; penaltyOnly?: boolean }; // valuation score: cheapest share +pts, most expensive share -pts (market cap now ÷ trailing net income or equity)
   exec?: "close" | "open" | "openAll" | "split"; // split: rebalance sells at the prior close, buys at the rebalance day's open; // close (default): rebalance at the prior close; open: rebalance at the rebalance day's open; openAll: also stops, disclosure exits and the NAV rule sell at the next day's open
   capital?: number;
@@ -459,8 +460,15 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
   const useKrics = opts.sector?.source === "krics";
   if (useKrics && !Object.values(stocks).some((s) => s.krics)) throw new Error("KRICS 업종 정의를 쓰려면 입력을 KRICS 분류와 함께 만들어야 합니다 (buildInput krics: true).");
   const clusterAt = (j: number, dec: string) => clusterSectors(input, j, dec);
+  // business theme known on the decision date (latest annual report filed before it); no theme -> KSIC 3-digit
+  const themeAt = (c: string, dec: string) => {
+    const th = stocks[c]?.themes;
+    let k: string | null = null;
+    if (th) for (const t of th) if (t.from < dec) k = t.key;
+    return k ?? stocks[c]?.sector ?? "?";
+  };
   const keyBy = (src: string | undefined, c: string, j: number, dec: string) =>
-    src === "cluster" ? clusterAt(j, dec).of[c] ?? `C:${name(c)}` : src === "krics" ? stocks[c]?.krics ?? "?" : src === "dart4" ? stocks[c]?.sector4 ?? stocks[c]?.sector ?? "?" : stocks[c]?.sector ?? "?";
+    src === "cluster" ? clusterAt(j, dec).of[c] ?? `C:${name(c)}` : src === "krics" ? stocks[c]?.krics ?? "?" : src === "theme" ? themeAt(c, dec) : src === "dart4" ? stocks[c]?.sector4 ?? stocks[c]?.sector ?? "?" : stocks[c]?.sector ?? "?";
   // sector for the momentum score (and the 2-per-sector rule)
   const secOf = (c: string, j: number, dec: string) => keyBy(opts.sector?.source, c, j, dec);
   // sector for the 30% cap: same as secOf unless capSource is given

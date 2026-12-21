@@ -4,6 +4,8 @@
 //   DART: corp codes, annual financials, industry codes, material-event filings
 //   FRED / ECOS: weekly US rates and spreads, KOSPI index, Korean base rate
 import { ecosSearch } from "@/lib/ecos";
+import { bizExtracts, themeOf, type CollectReport } from "./biz";
+import { isTheme, themeLabel, themesWith } from "./themes";
 import { assignKrics, isKrics, kricsAsOf, kricsLabel, KRICS_START, type KricsAssignReport, type KricsSnap } from "./krics";
 import { fredObservations } from "@/lib/fred";
 import { mapLimit } from "@/lib/krx";
@@ -393,7 +395,7 @@ const KSIC: Record<string, string> = {
   "110": "음료", "204A": "화장품", "120": "담배", "192": "석유정제", "191": "코크스", "239": "비금속광물",
 };
 export const sectorLabel = (s: string) =>
-  isKrics(s) ? kricsLabel(s) : s.startsWith("D4:") ? `${KSIC[s.slice(3, 6)] ?? "업종"} ${s.slice(3)}` : KSIC[s] ?? `업종 ${s}`;
+  isTheme(s) ? themeLabel(s) : isKrics(s) ? kricsLabel(s) : s.startsWith("D4:") ? `${KSIC[s.slice(3, 6)] ?? "업종"} ${s.slice(3)}` : KSIC[s] ?? `업종 ${s}`;
 
 // Holding companies are left out before scoring (POSCO홀딩스 stays, as in earlier runs).
 const HOLDCO = new Set([
@@ -418,6 +420,9 @@ export interface BuildOptions {
   priceSource?: PriceSource;
   prelim?: boolean; // also read preliminary earnings filings
   krics?: boolean; // also give every stock its KRX industry group (KRICS) from the KRX index site
+  themes?: boolean; // also give every stock its business theme from its annual reports (사업의 내용)
+  themeBudgetMs?: number; // time allowed for downloading annual reports that are not stored yet
+  themePatch?: Record<string, Record<string, number | string>>; // changes to the theme dictionary
 }
 export interface BuildReport {
   timings: Record<string, number>;
@@ -429,6 +434,7 @@ export interface BuildReport {
   eventStats: EventStats;
   hikes: string[];
   krics?: KricsAssignReport;
+  themes?: { reports: CollectReport[]; matched: number; unmatched: number; byTheme: Record<string, number> };
 }
 
 export async function buildInput(keys: { krx: string; dart: string; ecos: string; fred: string; fsc?: string }, o: BuildOptions) {
@@ -628,6 +634,37 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
     stocks[c].sector4 = full === "?" ? "?" : full.length >= 4 ? `D4:${full.slice(0, 4)}` : `D4:${full}`;
   }
   const kricsReport = o.krics ? assignKrics(stocks, Ks) : undefined;
+  let themeReport: BuildReport["themes"];
+  if (o.themes) {
+    const t5 = Date.now();
+    const cmap = await corpCodes(keys.dart);
+    const thd = themesWith(o.themePatch);
+    const y0 = +o.start.slice(0, 4) - 2, y1 = Math.min(+o.end.slice(0, 4) - 1, +new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 4) - 1);
+    const deadline = Date.now() + (o.themeBudgetMs ?? 60000);
+    const reports: CollectReport[] = [];
+    const byTheme: Record<string, number> = {};
+    let matched = 0, unmatched = 0;
+    const codes = allCodes.filter((c) => cmap.has(c));
+    for (let fy = y0; fy <= y1; fy++) {
+      const { entries, report: rep } = await bizExtracts(keys.dart, fy, codes.map((c) => cmap.get(c)!), deadline);
+      reports.push(rep);
+      for (const c of codes) {
+        const e = entries.get(cmap.get(c)!);
+        if (!e) continue;
+        const k = themeOf(e, thd);
+        (stocks[c].themes ??= []).push({ from: e.d, key: k });
+        if (fy === y1) {
+          if (k) {
+            matched++;
+            byTheme[k] = (byTheme[k] ?? 0) + 1;
+          } else unmatched++;
+        }
+      }
+    }
+    for (const c of codes) stocks[c].themes?.sort((a, b) => (a.from < b.from ? -1 : 1));
+    themeReport = { reports, matched, unmatched, byTheme };
+    lap("themes", t5);
+  }
   timings.total = Math.round((Date.now() - t0) / 100) / 10;
   timings.dart_calls = dartCalls;
   timings.fsc_days = srcCount.fsc;
@@ -663,6 +700,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
     eventStats,
     hikes,
     ...(kricsReport ? { krics: kricsReport } : {}),
+    ...(themeReport ? { themes: themeReport } : {}),
   };
   return { input, report };
 }

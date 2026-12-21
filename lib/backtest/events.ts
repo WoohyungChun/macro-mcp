@@ -106,7 +106,7 @@ async function holderRows(key: string, corp: string) {
 }
 
 // Older filings are EUC-KR: read the XML declaration, and fall back to EUC-KR when the bytes are not valid UTF-8.
-function decodeXml(b: Uint8Array): string {
+export function decodeXml(b: Uint8Array): string {
   const head = new TextDecoder("latin1").decode(b.subarray(0, 200));
   const enc = /encoding\s*=\s*["']([^"']+)["']/i.exec(head)?.[1]?.toLowerCase();
   if (enc && enc !== "utf-8" && enc !== "utf8") {

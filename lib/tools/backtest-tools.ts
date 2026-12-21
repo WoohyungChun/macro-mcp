@@ -57,6 +57,8 @@ export function registerBacktestTools(server: McpServer) {
         earn_test: z.boolean().default(false).describe("Also compare earnings-quality rules: one quarter over 50/60% of the last 4 quarters' operating profit -5/-10, latest quarter's operating profit below both the previous quarter and the same quarter a year earlier -5/-10, growth = median of the last 4 quarters' year-on-year growth, and combinations"),
         fix_test: z.boolean().default(false).describe("Also compare: no re-entry for one rebalance after a stop or disclosure sale, the NAV -10% rule also halving the next rebalance's equity target, and both"),
         sector_scheme: z.enum(["ksic", "krics"]).default("ksic").describe("Sector definition of the base run and its variants (sector score and 30% cap): ksic = DART industry code, 3 digits (the live fund's rule); krics = KRX industry group (KRICS level 2, from the KRX index site; membership on the end date and each universe date, dates before 2025-01-02 use 2025-01-02, stocks missing from the lists get the KRICS group most of their KSIC code belongs to)"),
+        theme_test: z.boolean().default(false).describe("Also compare the sector momentum score by business theme (from each company's annual report '사업의 내용', the dictionary of business_themes; companies with no theme keep their KSIC 3-digit sector) with the current KSIC 3-digit rule, with the 30% cap by KSIC or by theme. Collect the reports first with business_themes"),
+        theme_patch: z.string().optional().describe("JSON changes to the theme dictionary for theme_test, as in business_themes patch"),
         combo_test: z.boolean().default(false).describe("Also compare sector definitions used separately for the momentum score and for the 30% sector cap: KSIC 3-digit / KSIC 4-digit / KRICS group for momentum × KSIC 3-digit / KRICS group for the cap, plus how many sectors of each definition have 3+ stocks"),
         krics_test: z.boolean().default(false).describe("Also compare KSIC vs KRICS sector definitions: definition only (30% cap) and with the sector momentum score, plus how concentrated each run's picks were by its own sectors and by KRICS groups"),
         sector_mom_test: z.boolean().default(false).describe("Also test the DART-industry sector momentum score over lookback 1/3/6 months × top/bottom share 1/4 or 1/3 × points ±3/±5/±10 (the base run has no sector score)"),
@@ -70,12 +72,12 @@ export function registerBacktestTools(server: McpServer) {
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test, core_test, sector_test, sector_mom_test, sector_score, sector_scheme, krics_test, combo_test, valuation_test, exec_test, fix_test, earn_test, scorecard: wantScore, daily_csv }) => {
+    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test, core_test, sector_test, sector_mom_test, sector_score, sector_scheme, krics_test, combo_test, theme_test, theme_patch, valuation_test, exec_test, fix_test, earn_test, scorecard: wantScore, daily_csv }) => {
       try {
         resetStoreStats();
         storeForget();
         const keys = { krx: resolveKrxKey(), dart: resolveDartKey(), ecos: resolveEcosKey(), fred: resolveFredKey(), fsc: optionalFscKey() };
-        const { input, report } = await buildInput(keys, { start, end, universeDates: universe_dates, kospiN: kospi_n, kosdaqN: kosdaq_n, krxParallel: krx_parallel, eventBudgetMs: event_budget_sec * 1000, priceSource: price_source, prelim: prelim_test, krics: sector_scheme === "krics" || krics_test || combo_test });
+        const { input, report } = await buildInput(keys, { start, end, universeDates: universe_dates, kospiN: kospi_n, kosdaqN: kosdaq_n, krxParallel: krx_parallel, eventBudgetMs: event_budget_sec * 1000, priceSource: price_source, prelim: prelim_test, krics: sector_scheme === "krics" || krics_test || combo_test, themes: theme_test, themeBudgetMs: 40000, themePatch: theme_patch ? JSON.parse(theme_patch) : undefined });
         const t = Date.now();
         const SRC = sector_scheme === "krics" ? ("krics" as const) : ("dart" as const);
         const SEC = sector_score ? ({ source: SRC, mom: true } as const) : SRC === "krics" ? ({ source: "krics" } as const) : undefined;
@@ -386,6 +388,64 @@ export function registerBacktestTools(server: McpServer) {
             `첫 유니버스 업종 수 — ${size("dart")} / ${size("dart4")} / ${size("krics")}`,
           ];
         }
+        let ttest: string[] = [];
+        if (theme_test) {
+          const tk = (c: string, dec: string) => {
+            let k: string | null = null;
+            for (const t of input.stocks[c]?.themes ?? []) if (t.from < dec) k = t.key;
+            return k ?? input.stocks[c]?.sector ?? "?";
+          };
+          const conc = (r: EngineResult, key: (c: string, dec: string) => string) => {
+            if (!r.decisions.length) return 0;
+            let mx = 0;
+            for (const dcs of r.decisions) {
+              const by: Record<string, number> = {};
+              for (const p of dcs.picks) by[key(p.code, dcs.date)] = (by[key(p.code, dcs.date)] ?? 0) + (p.w ?? 0);
+              mx += Math.max(0, ...Object.values(by));
+            }
+            return Math.round((mx / r.decisions.length) * 10) / 10;
+          };
+          const ds = (c: string) => input.stocks[c]?.sector ?? "?";
+          const combos: [string, string, "dart" | "theme", "dart" | "theme", boolean][] = [
+            ["KSIC 3자리", "KSIC 3자리", "dart", "dart", true],
+            ["사업 테마", "KSIC 3자리", "theme", "dart", true],
+            ["사업 테마", "사업 테마", "theme", "theme", true],
+            ["없음", "사업 테마", "dart", "theme", false],
+          ];
+          const rows: (string | number)[][] = [];
+          let lastT: EngineResult["decisions"][number]["sectors"] | undefined;
+          for (const [mL, cL, src, cap, mom] of combos) {
+            const r = runBacktest(input, { rebalance, sector: { source: src, capSource: cap, mom } });
+            const st = stats(r.nav.map((x) => x.nav));
+            rows.push([mL, cL, st.ret, st.mdd, st.vol, st.sharpe, r.trades.length, conc(r, (c) => ds(c)), conc(r, tk)]);
+            if (src === "theme" && cap === "dart") lastT = r.decisions[r.decisions.length - 1]?.sectors;
+          }
+          // groups in the first universe on the start date: how many have 3+ stocks
+          const u0 = input.universes[0].codes;
+          const size = (f: (c: string) => string) => {
+            const m: Record<string, number> = {};
+            for (const c of u0) {
+              const k = f(c);
+              if (k !== "?") m[k] = (m[k] ?? 0) + 1;
+            }
+            const v = Object.values(m), ok = v.filter((x) => x >= 3);
+            return `${v.length}개 중 3종목 이상 ${ok.length}개 · 점수 받는 종목 ${ok.reduce((a, b) => a + b, 0)}/${u0.length}`;
+          };
+          const th = report.themes;
+          ttest = [
+            `\n### 사업 테마 섹터 모멘텀 비교 (리밸런싱 ${rebalance}, 손절 -15%)`,
+            mdTable(["모멘텀 분류", "30% 상한 분류", "수익률 %", "MDD %", "변동성 %", "샤프", "거래", "최대 비중 % (KSIC 3자리)", "최대 비중 % (테마)"], rows),
+            `테마 = 그 리밸런싱 전에 제출된 가장 최근 사업보고서의 '사업의 내용'으로 정한 테마, 테마가 없는 회사는 KSIC 3자리 업종. 모멘텀 규칙은 같음(3개월, 상위·하위 1/4 ±5, 3종목 이상 그룹).`,
+            `첫 유니버스 그룹 수 — KSIC 3자리: ${size(ds)} / 사업 테마: ${size((c) => tk(c, input.start))}`,
+            ...(lastT ? [`마지막 리밸런싱 · 테마 — 강한: ${lastT.top.map((x) => sectorLabel(x)).join(", ") || "-"} / 약한: ${lastT.bottom.map((x) => sectorLabel(x)).join(", ") || "-"}`] : []),
+            ...(th
+              ? [
+                  `사업보고서: ${th.reports.map((r) => `${r.fy} 저장 ${r.stored}·새로 ${r.fetched}·남음 ${r.left}·없음 ${r.noFiling.length}`).join(" / ")}`,
+                  `마지막 사업연도 기준 테마 있음 ${th.matched} · 없음 ${th.unmatched}${th.reports.some((r) => r.left) ? " · ⚠ 받지 못한 보고서가 있어 그 회사들은 KSIC로 계산됨 (business_themes로 먼저 모으세요)" : ""}`,
+                ]
+              : []),
+          ];
+        }
         let ctest: string[] = [];
         if (core_test) {
           const rows: (string | number)[][] = [];
@@ -526,6 +586,7 @@ export function registerBacktestTools(server: McpServer) {
         out.push(...stest);
         out.push(...ktest);
         out.push(...combo);
+        out.push(...ttest);
         out.push(...ctest);
         out.push(...ptest);
         out.push(...wtest);
