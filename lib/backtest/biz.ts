@@ -28,7 +28,7 @@ export interface BizEntry {
   s?: "nosec" | "fail"; // why t is empty or a fallback
   v?: number; // extraction version (entries of older versions are read again)
 }
-export const BIZ_VERSION = 2;
+export const BIZ_VERSION = 3;
 
 const listMem = new Map<string, Promise<Map<string, AnnualFiling>>>();
 // Earliest annual report for fiscal year fy of every KOSPI / KOSDAQ company (corp code -> filing).
@@ -94,6 +94,8 @@ export function businessSection(xmlFiles: Record<string, Uint8Array>, rcept: str
     for (const m of t.matchAll(START)) {
       const after = t.slice(m.index! + m[0].length, m.index! + m[0].length + 120);
       if (/^\s*['’"」』)]|^\s*(?:을|를|의|에|과|및|참조)/.test(after)) continue; // cross-reference
+      const toc = t.slice(m.index! + m[0].length, m.index! + m[0].length + 500);
+      if (/-{5,}|\.{5,}|…{3,}|·{5,}/.test(toc) || /(?:III|Ⅲ)\s*\.\s*재\s*무/.test(toc)) continue; // table of contents
       if (/사\s*업\s*의\s*개\s*요/.test(after)) {
         best = m.index!;
         break;
