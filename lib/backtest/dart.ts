@@ -20,11 +20,12 @@ export function resetDartCalls() {
   dartCalls = 0;
 }
 
-// Answers that no longer change are kept in the persistent store: filing lists whose window ended over a week ago,
+// Answers that no longer change are kept in the persistent store: filing lists whose window ended before yesterday
+// (filings keep their filing date, so a past day's list does not change; a day is final from 21:00 KST the next day),
 // company profiles, and filed financial statements (only when DART returned data).
 function storeSlot(path: string, params: Record<string, string>): { bucket: string; key: string; keepEmpty: boolean } | null {
   const key = Object.keys(params).sort().map((k) => `${k}=${params[k]}`).join("&");
-  if (path === "list.json" && params.end_de && daysAgo(params.end_de) > 7) return { bucket: `dart/list/${params.bgn_de ?? ""}_${params.end_de}`, key, keepEmpty: true };
+  if (path === "list.json" && params.end_de && daysAgo(params.end_de) > 1.5) return { bucket: `dart/list/${params.bgn_de ?? ""}_${params.end_de}`, key, keepEmpty: true };
   if (path === "company.json") return { bucket: "dart/company", key, keepEmpty: false };
   if (path === "fnlttMultiAcnt.json") return { bucket: `dart/fin/${params.bsns_year}_${params.reprt_code}`, key, keepEmpty: false };
   return null;

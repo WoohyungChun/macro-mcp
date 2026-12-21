@@ -3,6 +3,7 @@ import { z } from "zod";
 import { resolveDartKey } from "@/lib/context";
 import { errorResult, mdTable, textResult } from "@/lib/http";
 import { docText, marketEvents, parsePrelim } from "@/lib/backtest/events";
+import { storeFlush } from "@/lib/backtest/store";
 
 const ymd = z.string().regex(/^\d{8}$/);
 const ORDER = { block: 0, release: 1, score: 2, ref: 3 } as const;
@@ -39,6 +40,7 @@ export function registerDartEventTools(server: McpServer) {
         if (end < start) throw new Error("end가 start보다 앞섭니다.");
         if ((d(end) - d(start)) / 86400000 > 31) throw new Error("기간은 31일 이내로 지정하세요.");
         const { rows, stats } = await marketEvents(resolveDartKey(), start, end, codes?.length ? new Set(codes) : null, include_reference);
+        await storeFlush(15000).catch(() => undefined);
         rows.sort(
           (a, b) =>
             ORDER[a.rule.kind] - ORDER[b.rule.kind] ||

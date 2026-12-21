@@ -329,7 +329,26 @@ async function listPages(key: string, params: Record<string, string>, parallel =
   return [((first.list ?? []) as RawFiling[]), ...more].flat();
 }
 
-// Backtest: every filing of each universe company over the whole period (one search per company).
+const ymd = (d: Date) => d.toISOString().slice(0, 10).replace(/-/g, "");
+const kstToday = () => ymd(new Date(Date.now() + 9 * 3600e3));
+const addDays = (s: string, n: number) => ymd(new Date(Date.UTC(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8) + n)));
+
+// Every KOSPI and KOSDAQ filing of each day from..to, one market-wide search per day and market. Each past day is
+// stored once it is final, so a later call only asks DART for the last day or two.
+export async function dailyMarketLists(key: string, from: string, to: string): Promise<RawFiling[]> {
+  const days: string[] = [];
+  for (let d = from; d <= to && days.length < 400; d = addDays(d, 1)) days.push(d);
+  const parts = await mapLimit(
+    days.flatMap((d) => (["Y", "K"] as const).map((cls) => ({ d, cls }))),
+    4,
+    ({ d, cls }) => listPages(key, { bgn_de: d, end_de: d, corp_cls: cls }, 3)
+  );
+  return parts.flat();
+}
+
+// Backtest and live picks: every filing of each universe company over the period. Long past windows: one search per
+// company. Windows that reach into the last month or so: one search per company for whole past months (bounds fixed
+// for a month, so they are stored and reused) and day-by-day market-wide lists for the recent days.
 
 export async function corpEvents(
   key: string,
@@ -341,14 +360,25 @@ export async function corpEvents(
 ): Promise<{ events: FilingEvent[]; stats: EventStats; prelims: Prelim[] }> {
   const t0 = Date.now();
   const st: EventStats = { listed: 0, kept: 0, holderChecked: 0, contractChecked: 0, contractUnknown: 0, contractSkipped: 0, byKey: {}, prelimRead: 0, prelimParsed: 0, prelimSkipped: 0 };
-  const lists = await mapLimit(corps, 8, async (c) => {
-    try {
-      return await listPages(key, { corp_code: c.corp, bgn_de: from, end_de: to }, 2);
-    } catch (e) {
-      if (e instanceof Error && e.message.startsWith("DART 인증")) throw e;
-      return [] as RawFiling[];
-    }
-  });
+  const perCorp = (bgn: string, end: string) =>
+    mapLimit(corps, 8, async (c) => {
+      try {
+        return await listPages(key, { corp_code: c.corp, bgn_de: bgn, end_de: end }, 2);
+      } catch (e) {
+        if (e instanceof Error && e.message.startsWith("DART 인증")) throw e;
+        return [] as RawFiling[];
+      }
+    });
+  const t = kstToday();
+  const cutMonth = ymd(new Date(Date.UTC(+t.slice(0, 4), +t.slice(4, 6) - 2, 1))); // first day of last month
+  let lists: RawFiling[][];
+  if (to < cutMonth) lists = await perCorp(from, to);
+  else {
+    const corpSet = new Set(corps.map((c) => c.corp));
+    const recent = (await dailyMarketLists(key, from > cutMonth ? from : cutMonth, to)).filter((r) => corpSet.has(r.corp_code));
+    const older = from < cutMonth ? (await perCorp(`${from.slice(0, 6)}01`, addDays(cutMonth, -1))).map((l) => l.filter((r) => r.rcept_dt >= from)) : [];
+    lists = [...older, recent];
+  }
   const codeOf = new Map(corps.map((c) => [c.corp, c.code]));
   const rows: Classified[] = [];
   const prelimRows: RawFiling[] = [];
@@ -410,12 +440,9 @@ export async function marketEvents(
   withRef: boolean
 ): Promise<{ rows: Classified[]; stats: EventStats }> {
   const st: EventStats = { listed: 0, kept: 0, holderChecked: 0, contractChecked: 0, contractUnknown: 0, contractSkipped: 0, byKey: {} };
-  const [y, k] = await Promise.all([
-    listPages(key, { bgn_de: from, end_de: to, corp_cls: "Y" }),
-    listPages(key, { bgn_de: from, end_de: to, corp_cls: "K" }),
-  ]);
+  const all = await dailyMarketLists(key, from, to);
   const rows: Classified[] = [];
-  for (const r of [...y, ...k]) {
+  for (const r of all) {
     st.listed++;
     const code = String(r.stock_code ?? "").trim();
     if (codes && !codes.has(code)) continue;
