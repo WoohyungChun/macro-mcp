@@ -151,7 +151,26 @@ export async function bizExtracts(
   deadline: number,
   retryFailed = false
 ): Promise<{ entries: Map<string, BizEntry>; report: CollectReport }> {
-  const filings = await annualFilings(key, fy);
+  const filings = new Map(await annualFilings(key, fy));
+  // companies listed as "기타" now (delisted, merged, moved) are not in the KOSPI/KOSDAQ lists: ask DART for each of them
+  const re = new RegExp(`사업보고서\\s*\\(\\s*${fy}\\.\\d{2}\\s*\\)`);
+  await mapLimit(
+    corps.filter((c) => !filings.has(c)),
+    6,
+    async (c) => {
+      try {
+        const obj = await dartJson("list.json", { corp_code: c, bgn_de: `${fy + 1}0101`, end_de: `${fy + 1}1231`, pblntf_ty: "A", page_count: "100" }, key);
+        for (const r of (obj.list as Record<string, string>[] | undefined) ?? []) {
+          if (!re.test(String(r.report_nm ?? ""))) continue;
+          const prev = filings.get(c);
+          if (prev && prev.date <= r.rcept_dt) continue;
+          filings.set(c, { corp: c, name: r.corp_name, stock: String(r.stock_code ?? "").trim(), rcept: r.rcept_no, date: r.rcept_dt });
+        }
+      } catch {
+        /* left without a filing */
+      }
+    }
+  );
   const bucket = `dart/biz/${fy}`;
   const entries = new Map<string, BizEntry>();
   const report: CollectReport = { fy, wanted: corps.length, noFiling: [], stored: 0, fetched: 0, failed: 0, noSection: 0, left: 0 };
