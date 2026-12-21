@@ -99,7 +99,7 @@ export function registerSectorTools(server: McpServer) {
         } else {
           const cc = await corpCodes(dartKey);
           const corps = want.map((c) => ({ code: c, corp: cc.get(c) ?? "" })).filter((x) => x.corp);
-          sec = await sectors(dartKey, corps);
+          sec = Object.fromEntries(Object.entries(await sectors(dartKey, corps)).map(([k, v]) => [k, v === "?" ? "?" : v.slice(0, 3)]));
         }
         const unit = scheme === "krics" ? "산업그룹" : "업종";
 

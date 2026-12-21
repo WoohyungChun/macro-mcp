@@ -368,7 +368,7 @@ export async function sectors(key: string, corps: { code: string; corp: string }
       try {
         const obj = await dartJson("company.json", { corp_code: c.corp }, key);
         const ind = String(obj.induty_code ?? "").trim();
-        s = ind ? ind.slice(0, 3) : "?";
+        s = ind || "?"; // full KSIC code as DART gives it (3-5 digits); callers cut it to the level they need
       } catch {
         s = "?";
       }
@@ -392,7 +392,8 @@ const KSIC: Record<string, string> = {
   "641": "은행", "651": "보험", "661": "금융지원", "105": "유가공", "107": "기타 식품", "108": "사료", "112": "담배",
   "110": "음료", "204A": "화장품", "120": "담배", "192": "석유정제", "191": "코크스", "239": "비금속광물",
 };
-export const sectorLabel = (s: string) => (isKrics(s) ? kricsLabel(s) : KSIC[s] ?? `업종 ${s}`);
+export const sectorLabel = (s: string) =>
+  isKrics(s) ? kricsLabel(s) : s.startsWith("D4:") ? `${KSIC[s.slice(3, 6)] ?? "업종"} ${s.slice(3)}` : KSIC[s] ?? `업종 ${s}`;
 
 // Holding companies are left out before scoring (POSCO홀딩스 stays, as in earlier runs).
 const HOLDCO = new Set([
@@ -621,7 +622,11 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
     throw new Error(
       `KRX가 거래일 ${missingDays.length}일의 시세를 비워 보냈습니다(${missingDays.slice(0, 8).join(", ")}${missingDays.length > 8 ? " …" : ""}). KRX 쪽 일시 장애로 보입니다. 잠시 뒤 다시 실행하세요.`
     );
-  for (const c of allCodes) stocks[c].sector = sec[c] ?? "?";
+  for (const c of allCodes) {
+    const full = sec[c] ?? "?";
+    stocks[c].sector = full === "?" ? "?" : full.slice(0, 3);
+    stocks[c].sector4 = full === "?" ? "?" : full.length >= 4 ? `D4:${full.slice(0, 4)}` : `D4:${full}`;
+  }
   const kricsReport = o.krics ? assignKrics(stocks, Ks) : undefined;
   timings.total = Math.round((Date.now() - t0) / 100) / 10;
   timings.dart_calls = dartCalls;

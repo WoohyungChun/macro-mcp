@@ -7,6 +7,7 @@ export interface StockInfo {
   name: string;
   market: "KOSPI" | "KOSDAQ";
   sector: string; // KSIC 3-digit from DART
+  sector4?: string; // KSIC 4-digit from DART, "D4:<code>" (3-digit code when DART gives only 3)
   krics?: string; // KRX industry group, "K:<code>" (only when the input was built with krics)
 }
 
@@ -87,7 +88,7 @@ export interface EngineOptions {
   diversify?: "corr" | "sector2" | "both";
   prelimFin?: boolean; // apply preliminary earnings to trailing-12-month income before the periodic report
   prelimScore?: boolean; // score operating-profit momentum from preliminary earnings // correlation ≥0.85 filter (default), at most 2 names per sector, or both
-  sector?: { mom?: boolean; trend?: boolean; caps?: boolean; source?: "dart" | "cluster" | "krics"; momDays?: number; momFrac?: number; momPts?: number }; // source: DART industry code (default) or groups of stocks that move together (120-day residual-return correlation, rebuilt at every rebalance); also used for the 30% sector cap // sector signals: 3-month relative strength score, 60-day sector trend penalty, index-aware name/sector caps
+  sector?: { mom?: boolean; trend?: boolean; caps?: boolean; source?: "dart" | "dart4" | "cluster" | "krics"; capSource?: "dart" | "dart4" | "krics"; momDays?: number; momFrac?: number; momPts?: number }; // source: DART industry code (default) or groups of stocks that move together (120-day residual-return correlation, rebuilt at every rebalance); also used for the 30% sector cap // sector signals: 3-month relative strength score, 60-day sector trend penalty, index-aware name/sector caps
   value?: { metric: "per" | "pbr"; scope: "all" | "sector"; frac: number; pts: number; penaltyOnly?: boolean }; // valuation score: cheapest share +pts, most expensive share -pts (market cap now ÷ trailing net income or equity)
   exec?: "close" | "open" | "openAll" | "split"; // split: rebalance sells at the prior close, buys at the rebalance day's open; // close (default): rebalance at the prior close; open: rebalance at the rebalance day's open; openAll: also stops, disclosure exits and the NAV rule sell at the next day's open
   capital?: number;
@@ -458,8 +459,14 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
   const useKrics = opts.sector?.source === "krics";
   if (useKrics && !Object.values(stocks).some((s) => s.krics)) throw new Error("KRICS 업종 정의를 쓰려면 입력을 KRICS 분류와 함께 만들어야 합니다 (buildInput krics: true).");
   const clusterAt = (j: number, dec: string) => clusterSectors(input, j, dec);
-  const secOf = (c: string, j: number, dec: string) =>
-    useCluster ? clusterAt(j, dec).of[c] ?? `C:${name(c)}` : useKrics ? stocks[c]?.krics ?? "?" : stocks[c]?.sector ?? "?";
+  const keyBy = (src: string | undefined, c: string, j: number, dec: string) =>
+    src === "cluster" ? clusterAt(j, dec).of[c] ?? `C:${name(c)}` : src === "krics" ? stocks[c]?.krics ?? "?" : src === "dart4" ? stocks[c]?.sector4 ?? stocks[c]?.sector ?? "?" : stocks[c]?.sector ?? "?";
+  // sector for the momentum score (and the 2-per-sector rule)
+  const secOf = (c: string, j: number, dec: string) => keyBy(opts.sector?.source, c, j, dec);
+  // sector for the 30% cap: same as secOf unless capSource is given
+  const capSrc = opts.sector?.capSource ?? opts.sector?.source;
+  if (capSrc === "krics" && !Object.values(stocks).some((s) => s.krics)) throw new Error("KRICS 상한을 쓰려면 입력을 KRICS 분류와 함께 만들어야 합니다 (buildInput krics: true).");
+  const capOf = (c: string, j: number, dec: string) => keyBy(capSrc, c, j, dec);
 
   // ---- sector signals, built from the universe's own prices (cap-weighted by market cap on the universe date)
   const secCache = new Map<number, { score: Record<string, number>; nameCap: Record<string, number>; secCap: Record<string, number>; top: string[]; bottom: string[]; down: string[] }>();
@@ -520,8 +527,14 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
     }
     const nameCap: Record<string, number> = {};
     for (const c of u.codes) if (caps[c]) nameCap[c] = Math.max(0.2, 0.8 * (caps[c] / (capTot || 1)));
+    const capW: Record<string, number> = {};
+    for (const c of u.codes) {
+      if (!caps[c]) continue;
+      const k = capOf(c, j, dec);
+      if (k !== "?") capW[k] = (capW[k] ?? 0) + caps[c] / (capTot || 1);
+    }
     const secCap: Record<string, number> = {};
-    for (const sec of Object.keys(secW)) secCap[sec] = Math.max(0.3, 0.8 * secW[sec]);
+    for (const sec of Object.keys(capW)) secCap[sec] = Math.max(0.3, 0.8 * capW[sec]);
     hit = { score, nameCap, secCap, top, bottom, down };
     secCache.set(j, hit);
     return hit;
@@ -651,7 +664,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
         }
       }
       const secs: Record<string, string[]> = {};
-      for (const c of Object.keys(w)) (secs[secOf(c, j, dates[j])] ??= []).push(c);
+      for (const c of Object.keys(w)) (secs[capOf(c, j, dates[j])] ??= []).push(c);
       for (const [sec, cs] of Object.entries(secs)) {
         const t = cs.reduce((a, c) => a + w[c], 0);
         if (t > sCap(sec) + 1e-12) {
