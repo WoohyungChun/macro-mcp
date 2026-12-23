@@ -11,6 +11,7 @@ import { registerSectorTools } from "./sector-tools";
 import { registerFundTools } from "./fund-tools";
 import { registerBizTools } from "./biz-tools";
 import { registerStrategyTools } from "./strategy-tools";
+import { registerMacroIndexTools } from "./macro-index-tools";
 
 function registerStatusTool(server: McpServer) {
   server.registerTool(
@@ -49,4 +50,5 @@ export function registerAllTools(server: McpServer) {
   registerBizTools(server);
   registerFundTools(server);
   registerStrategyTools(server);
+  registerMacroIndexTools(server);
 }
