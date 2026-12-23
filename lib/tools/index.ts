@@ -12,6 +12,7 @@ import { registerFundTools } from "./fund-tools";
 import { registerBizTools } from "./biz-tools";
 import { registerStrategyTools } from "./strategy-tools";
 import { registerMacroIndexTools } from "./macro-index-tools";
+import { registerKofiaTools } from "./kofia-tools";
 
 function registerStatusTool(server: McpServer) {
   server.registerTool(
@@ -51,4 +52,5 @@ export function registerAllTools(server: McpServer) {
   registerFundTools(server);
   registerStrategyTools(server);
   registerMacroIndexTools(server);
+  registerKofiaTools(server);
 }
