@@ -10,13 +10,14 @@
 //  - A request older than `from` fetches only the missing older part.
 //  - A request past `checkedTo`, or touching the last `overlapDays` when the series was last refreshed more than
 //    12 hours ago, refetches from `checkedTo - overlapDays` and replaces those rows (recent values get revised).
-//  - Rows outside a refetched range are never deleted, so values the source no longer serves stay.
+//  - Stored rows are never deleted, so values the source no longer serves stay. Writes are merged with the copy
+//    another server instance may have saved meanwhile (store.ts storeSetMerged).
 //  - "full" series (the leading index, which ECOS can rebase) are refetched whole when stale, never pieced together,
 //    and each changed full download is also kept as a dated snapshot in "macro/<series>-vintages".
 // Without BLOB_READ_WRITE_TOKEN this falls back to fetching from the source, as before.
 import { ecosSearch } from "@/lib/ecos";
 import { fredObservations } from "@/lib/fred";
-import { storeEnabled, storeGet, storeSet } from "./store";
+import { storeEnabled, storeGet, storeSet, storeSetMerged } from "./store";
 
 export type Row = [string, string];
 export interface StoredSeries {
@@ -48,13 +49,10 @@ export function shift(d: string, days: number): string {
 }
 export const kstToday = (now = Date.now()) => ymd(now + 9 * 3600e3);
 
-function merge(spec: SeriesSpec, old: Row[], fresh: Row[], a: string, b: string): Row[] {
-  const keep = old.filter((r) => {
-    const k = spec.key(r[0]);
-    return k < a || k > b;
-  });
+// Fresh rows replace stored rows of the same date; stored rows the source no longer returns are kept (never deleted).
+function merge(spec: SeriesSpec, old: Row[], fresh: Row[]): Row[] {
   const m = new Map<string, Row>();
-  for (const r of keep) m.set(r[0], r);
+  for (const r of old) m.set(r[0], r);
   for (const r of fresh) m.set(r[0], r);
   return [...m.values()].sort((x, y) => (spec.key(x[0]) < spec.key(y[0]) ? -1 : spec.key(x[0]) > spec.key(y[0]) ? 1 : 0));
 }
@@ -77,14 +75,14 @@ export async function syncSeries(spec: SeriesSpec, stored: StoredSeries | undefi
       const a = needOlder ? start : s.from;
       const rows = await spec.fetch(a, endEff > s.checkedTo ? endEff : s.checkedTo);
       fetched += rows.length;
-      s = { rows: merge(spec, s.rows, rows, a, "99999999"), from: a, checkedTo: endEff > s.checkedTo ? endEff : s.checkedTo, fetchedAt: now };
+      s = { rows: merge(spec, s.rows, rows), from: a, checkedTo: endEff > s.checkedTo ? endEff : s.checkedTo, fetchedAt: now };
       changed = true;
     } else {
       if (needOlder) {
         const b = shift(s.from, -1);
         const rows = await spec.fetch(start, b);
         fetched += rows.length;
-        s = { ...s, rows: merge(spec, s.rows, rows, start, b), from: start };
+        s = { ...s, rows: merge(spec, s.rows, rows), from: start };
         changed = true;
       }
       if (needTail) {
@@ -92,7 +90,7 @@ export async function syncSeries(spec: SeriesSpec, stored: StoredSeries | undefi
         const b = endEff > s.checkedTo ? endEff : s.checkedTo;
         const rows = await spec.fetch(a, b);
         fetched += rows.length;
-        s = { ...s, rows: merge(spec, s.rows, rows, a, b), checkedTo: b, fetchedAt: now };
+        s = { ...s, rows: merge(spec, s.rows, rows), checkedTo: b, fetchedAt: now };
         changed = true;
       }
     }
@@ -103,6 +101,24 @@ export async function syncSeries(spec: SeriesSpec, stored: StoredSeries | undefi
   }
   const inRange = s.rows.filter((r) => spec.key(r[0]) >= start && spec.key(r[0]) <= end).length;
   return { stored: s, changed, fromStore: Math.max(0, inRange - fetched), fetched };
+}
+
+// Two copies of one series (another server instance may have written meanwhile): keep every row of both, the more
+// recently fetched copy wins on dates both have, and the covered range is the union.
+export function mergeStored(spec: { key: (d: string) => string }, remote: StoredSeries, local: StoredSeries): StoredSeries {
+  const [older, newer] = remote.fetchedAt > local.fetchedAt ? [local, remote] : [remote, local];
+  const m = new Map<string, Row>();
+  for (const r of older.rows) m.set(r[0], r);
+  for (const r of newer.rows) m.set(r[0], r);
+  const rows = [...m.values()].sort((x, y) => (spec.key(x[0]) < spec.key(y[0]) ? -1 : spec.key(x[0]) > spec.key(y[0]) ? 1 : 0));
+  // the covered range is claimed as one stretch only if the two ranges overlap or touch; otherwise the newer copy's range
+  const joined = !(remote.checkedTo < shift(local.from, -1) || local.checkedTo < shift(remote.from, -1));
+  return {
+    rows,
+    from: joined ? (remote.from < local.from ? remote.from : local.from) : newer.from,
+    checkedTo: joined ? (remote.checkedTo > local.checkedTo ? remote.checkedTo : local.checkedTo) : newer.checkedTo,
+    fetchedAt: Math.max(remote.fetchedAt, local.fetchedAt),
+  };
 }
 
 // ---------- per-run statistics for tool output
@@ -136,7 +152,7 @@ async function getRows(spec: SeriesSpec, start: string, end: string): Promise<Ro
     const prev = await storeGet<StoredSeries>(bucketName, "v1");
     const r = await syncSeries(spec, prev, start, end);
     if (r.changed) {
-      await storeSet(bucketName, "v1", r.stored);
+      await storeSetMerged(bucketName, "v1", r.stored, (remote, local) => mergeStored(spec, remote as StoredSeries, local as StoredSeries));
       if (spec.full) await keepVintage(spec, r.stored.rows);
     }
     const st = macroStoreStats.series.get(spec.id) ?? { label: spec.label, fromStore: 0, fetched: 0 };
@@ -158,7 +174,8 @@ async function keepVintage(spec: SeriesSpec, rows: Row[]) {
   if (last && JSON.stringify(last) === JSON.stringify(rows)) return;
   const key = kstToday();
   await storeSet(name, key, rows);
-  if (!idx.includes(key)) await storeSet(name, "index", [...idx, key]);
+  if (!idx.includes(key))
+    await storeSetMerged(name, "index", [...idx, key], (remote, local) => [...new Set([...(remote as string[]), ...(local as string[])])].sort());
   macroStoreStats.vintages++;
 }
 
