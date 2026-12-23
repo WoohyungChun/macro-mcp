@@ -75,6 +75,32 @@ export async function storeGet<T>(name: string, key: string): Promise<T | undefi
   return v;
 }
 
+// Like storeSet, but at flush time the bucket is read again from the store and `merge(remote, local)` decides the
+// value written for this key, so a run that started from an older copy does not erase what another server
+// instance wrote meanwhile. Other keys that only the remote copy has are kept as well.
+type Merge = (remote: unknown, local: unknown) => unknown;
+const mergers = new Map<string, Map<string, Merge>>();
+export async function storeSetMerged(name: string, key: string, value: unknown, merge: Merge): Promise<void> {
+  if (!storeEnabled()) return;
+  await storeSet(name, key, value);
+  const m = mergers.get(name) ?? new Map<string, Merge>();
+  m.set(key, merge);
+  mergers.set(name, m);
+}
+
+async function readFresh(name: string): Promise<Record<string, unknown> | undefined> {
+  const path = `${PREFIX}${name}.json.gz`;
+  let url = (await blobUrls()).get(path);
+  if (!url) {
+    urls = null; // the blob may have been created after the list was taken
+    url = (await blobUrls()).get(path);
+  }
+  if (!url) return undefined;
+  const res = await fetch(`${url}?v=${Date.now()}`, { cache: "no-store", signal: AbortSignal.timeout(20000) });
+  if (!res.ok) return undefined;
+  return JSON.parse(strFromU8(gunzipSync(new Uint8Array(await res.arrayBuffer())))) as Record<string, unknown>;
+}
+
 export async function storeSet(name: string, key: string, value: unknown): Promise<void> {
   if (!storeEnabled()) return;
   const b = await bucket(name);
@@ -93,6 +119,15 @@ export async function storeFlush(maxMs = 30000): Promise<void> {
         const b = await p;
         if (!b.dirty) return;
         try {
+          const m = mergers.get(name);
+          if (m) {
+            const remote = await readFresh(name);
+            if (remote) {
+              const merged: Record<string, unknown> = { ...remote, ...b.data };
+              for (const [k, f] of m) merged[k] = remote[k] === undefined ? b.data[k] : f(remote[k], b.data[k]);
+              b.data = merged;
+            }
+          }
           const body = gzipSync(strToU8(JSON.stringify(b.data)), { level: 6 });
           await put(`${PREFIX}${name}.json.gz`, Buffer.from(body), {
             access: "public",
@@ -104,6 +139,7 @@ export async function storeFlush(maxMs = 30000): Promise<void> {
           });
           b.dirty = false;
           b.added = 0;
+          mergers.delete(name);
           storeStats.written++;
         } catch (e) {
           storeStats.writeErrors++;
