@@ -25,9 +25,10 @@ https://<your-project>.vercel.app/api/mcp?ecos_key=ECOS_KEY&fred_key=FRED_KEY&kr
 | `fred_search`, `fred_get_series` | FRED 80만 개 시계열 검색과 조회 (units=pc1 → 전년비) |
 | `krx_stock_history` | 종목 일별 주가와 리스크 지표(수익률, 변동성, 고점 대비, MDD, 거래대금) |
 | `krx_risk_compare` | 여러 종목 변동성·낙폭 비교와 수익률 상관계수 |
-| `krx_daily_closes` | 여러 종목 일별 종가(또는 시가총액) CSV 표 — 백테스트용, 한 번에 평일 80일·60종목 |
+| `krx_daily_closes` | 여러 종목 일별 종가(또는 시가총액) CSV 표 — 백테스트용, 서버 저장분 우선 (한 번에 평일 260일, KRX만 쓸 때 80일)·60종목, `max_date` 잠금 |
 | `krx_market_snapshot` | 코스피·코스닥 상승률/하락률/거래대금/시총 순위 |
 | `fund_backtest` | 퀄리티 롱온리 펀드 백테스트를 서버에서 계산 (KOSPI 상위 200 + KOSDAQ 상위 150 시총 근사, 1~4분 소요, 모의) |
+| `strategy_backtest` | 전략 레시피(유니버스·점수 재료·종목 수·주기·비중·시장 필터·손절) 백테스트. 펀드 1호 규칙과 별개, 같은 저장 데이터 사용, `max_date`로 잠긴 기간 거절 (모의) |
 | `dart_events` | 기간 내 KOSPI·KOSDAQ 전체 공시를 받아 제외·점수·참고로 분류 (백테스트와 같은 규칙) |
 | `sector_momentum` | 섹터 모멘텀 점수 (DART 업종 기본, `scheme=krics`로 KRICS 산업그룹 비교) |
 | `krics_sectors` | KRX 증시전용 산업분류(KRICS) 조회: 종목별 섹터·산업그룹, 그룹별 종목, 그룹 크기 (키 불필요, 2025-01-02 이후) |
