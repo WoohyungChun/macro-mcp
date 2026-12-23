@@ -29,6 +29,7 @@ https://<your-project>.vercel.app/api/mcp?ecos_key=ECOS_KEY&fred_key=FRED_KEY&kr
 | `krx_market_snapshot` | 코스피·코스닥 상승률/하락률/거래대금/시총 순위 |
 | `fund_backtest` | 퀄리티 롱온리 펀드 백테스트를 서버에서 계산 (KOSPI 상위 200 + KOSDAQ 상위 150 시총 근사, 1~4분 소요, 모의) |
 | `strategy_backtest` | 전략 레시피(유니버스·점수 재료·종목 수·주기·비중·시장 필터·손절) 백테스트. 펀드 1호 규칙과 별개, 같은 저장 데이터 사용, `max_date`로 잠긴 기간 거절 (모의) |
+| `macro_index_backtest` | 매크로 신호로 KOSPI 지수의 주식 비중을 조절한 장기 백테스트(1995년~). 펀드 규칙 기본값, 환율·경기선행지수·BAA10Y 신호 추가, 신호 하나씩 빼기 비교 (모의) |
 | `dart_events` | 기간 내 KOSPI·KOSDAQ 전체 공시를 받아 제외·점수·참고로 분류 (백테스트와 같은 규칙) |
 | `sector_momentum` | 섹터 모멘텀 점수 (DART 업종 기본, `scheme=krics`로 KRICS 산업그룹 비교) |
 | `krics_sectors` | KRX 증시전용 산업분류(KRICS) 조회: 종목별 섹터·산업그룹, 그룹별 종목, 그룹 크기 (키 불필요, 2025-01-02 이후) |
