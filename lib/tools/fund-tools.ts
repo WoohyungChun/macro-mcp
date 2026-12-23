@@ -4,7 +4,7 @@ import { optionalFscKey, resolveDartKey, resolveEcosKey, resolveFredKey, resolve
 import { errorResult, mdTable, textResult } from "@/lib/http";
 import { mapLimit } from "@/lib/krx";
 import { runBacktest } from "@/lib/backtest/engine";
-import { buildInput, daySnap, sectorLabel, shiftDays, weekdays } from "@/lib/backtest/data";
+import { buildInput, macroCoverageNote, daySnap, sectorLabel, shiftDays, weekdays } from "@/lib/backtest/data";
 import { resetStoreStats, storeFlush, storeForget } from "@/lib/backtest/store";
 import { kricsLabel } from "@/lib/backtest/krics";
 
@@ -208,6 +208,8 @@ export function registerFundTools(server: McpServer) {
         if (d.sectors) out.push(`섹터 모멘텀 상위: ${d.sectors.top.map((x) => sectorLabel(x)).join(", ")} · 하위: ${d.sectors.bottom.map((x) => sectorLabel(x)).join(", ")}`);
         const q = r.quality.slice(-1)[0];
         if (q) out.push(`재무: ${q.label} (적격 ${q.eligible} / 제외 ${q.excluded})`);
+        const mnote = macroCoverageNote(report.macroCoverage);
+        if (mnote) out.push(mnote);
         out.push(`소요 시간 ${report.timings.total}초 · 공시 ${report.filings}건 반영`);
         out.push(`\n규칙은 fund_backtest 기본 실행과 같습니다. 모의 운용 참고 자료이며 투자 조언이 아닙니다.`);
         await storeFlush(15000);

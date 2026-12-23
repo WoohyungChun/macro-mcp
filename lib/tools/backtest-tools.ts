@@ -3,7 +3,7 @@ import { z } from "zod";
 import { optionalFscKey, resolveDartKey, resolveEcosKey, resolveFredKey, resolveKrxKey } from "@/lib/context";
 import { errorResult, mdTable, textResult } from "@/lib/http";
 import { attribution, runBacktest, stats, type EngineResult } from "@/lib/backtest/engine";
-import { buildInput, sectorLabel } from "@/lib/backtest/data";
+import { buildInput, macroCoverageNote, sectorLabel } from "@/lib/backtest/data";
 import { kricsLabel } from "@/lib/backtest/krics";
 import { scorecard, SCORE_ROWS } from "@/lib/backtest/metrics";
 import { runTrading } from "@/lib/backtest/trading";
@@ -515,6 +515,8 @@ export function registerBacktestTools(server: McpServer) {
         const out: string[] = [];
         const last = nav[nav.length - 1];
         out.push(`## 펀드 백테스트 ${start} ~ ${last.date} (유니버스 KOSPI 상위 ${kospi_n} + KOSDAQ 상위 ${kosdaq_n}, 시총 근사)`);
+        const mnote = macroCoverageNote(report.macroCoverage);
+        if (mnote) out.push(`\n${mnote}\n`);
         out.push(
           mdTable(
             ["설정", "수익률 %", "MDD %", "변동성 %", "샤프", "최종 NAV", "거래"],
@@ -627,6 +629,7 @@ export function registerBacktestTools(server: McpServer) {
           `- 공시: 조회 ${es.listed}건 중 반영 ${es.kept}건 (${Object.entries(es.byKey).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(", ")}) · 5% 보고 확인 ${es.holderChecked}건 · 공급계약 원문 확인 ${es.contractChecked}건(비율 미확인 ${es.contractUnknown}, 시간 제한으로 생략 ${es.contractSkipped})`
         );
         out.push(`- 반영 공시 ${report.filings}건 · 기준금리 인상일 ${report.hikes.join(", ") || "없음"}`);
+        out.push(`- 매크로 자료: 기간 내 ${report.macroCoverage.weeks}주 중 미국 신호 3개를 판단한 주 ${report.macroCoverage.used}주${report.macroCoverage.hyFrom ? ` · 하이일드 스프레드 ${report.macroCoverage.hyFrom}부터` : ""}`);
         if (report.corporateActions.length)
           out.push(`- 주가 조정(분할·무상증자 등) ${report.corporateActions.length}건: ${report.corporateActions.slice(0, 25).map((c) => `${c.name} ${c.date} ×${c.ratio}`).join(", ")}`);
         out.push(`- 소요 시간(초): ${Object.entries(report.timings).map(([k, v]) => `${k} ${v}`).join(", ")}`);
