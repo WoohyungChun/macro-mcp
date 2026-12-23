@@ -43,6 +43,14 @@ https://<your-project>.vercel.app/api/mcp?ecos_key=ECOS_KEY&fred_key=FRED_KEY&kr
 `fund_backtest`는 커넥터 URL에 `fsc_key`(공공데이터포털 '금융위원회_주식시세정보' Encoding 인증키)가 있으면 2020-01-02 이후 시세를 그 API에서 하루 1번 호출로 받고, 아직 공개되지 않은 최근 날짜와 키가 없을 때만 KRX API를 씁니다. `price_source`로 `fsc` 또는 `krx`만 쓰도록 바꿀 수 있습니다.
 
 
+## 매크로 자료 저장
+`fund_backtest`, `fund_picks`, `strategy_backtest`, `macro_index_backtest`가 쓰는 매크로 시계열(FRED 주간 DGS10·BAMLH0A0HYM2·T10Y2Y·BAA10Y, ECOS 일별 KOSPI·기준금리·원/달러, ECOS 월별 경기선행지수 순환변동치)은 Vercel Blob(설정된 경우)에 지표별로 저장됩니다.
+- 저장분이 요청 기간을 덮으면 원천에 묻지 않고, 더 이른 기간이나 저장된 마지막 날 이후만 새로 받습니다. 마지막 35일(ECOS 일별 10일)은 12시간이 지나면 다시 받아 수정값을 반영합니다.
+- 원천이 더 이상 주지 않는 옛 값(예: FRED가 최근 3년만 보여 주는 하이일드 스프레드)은 지우지 않습니다.
+- 경기선행지수는 기준 개편에 대비해 갱신할 때 전체를 다시 받고, 값이 바뀐 다운로드는 날짜별 사본(`macro/ECOS-901Y067-I16E-vintages`)으로도 남깁니다.
+- 원천(FRED·ECOS)이 실패해도 저장분이 요청 기간을 덮으면 저장분으로 계산하고 출력에 표시합니다.
+- 결과 끝의 "매크로 자료(저장소)" 줄에 지표별 저장분/새로 받은 행 수가 나옵니다.
+
 ## KRICS 산업분류
 `krics_sectors`, `sector_momentum`(scheme=krics), `fund_picks`(sector_scheme=krics), `fund_backtest`(sector_scheme=krics, krics_test)는
 KRX 지수 홈페이지의 KRICS 산업분류 > 산업별 종목현황 화면이 쓰는 공개 조회(OTP 발급 후 조회, 로그인·키 불필요)로

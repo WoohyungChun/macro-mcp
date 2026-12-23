@@ -3,8 +3,7 @@
 // macro rule can be studied over IMF 1997-98, 2008 and 2020 rather than only the years with stock data.
 // Simplifications: price index (no dividends), cash earns 0%, cost on each change of the equity share.
 
-import { ecosSearch } from "@/lib/ecos";
-import { fredObservations } from "@/lib/fred";
+import { macroEcosDaily, macroEcosMonthly, macroFredWeekly } from "./macrostore";
 import { stats } from "./engine";
 
 export type MacroSignalName = "us10y_jump" | "credit_spread" | "curve_inversion" | "bok_hike" | "kospi_drawdown" | "fx_jump" | "cli_down";
@@ -40,7 +39,6 @@ export const FUND_SIGNALS: MacroSignal[] = [
 ];
 export const FUND_EXPOSURE = [0.9, 0.9, 0.75, 0.55];
 
-const iso = (s: string) => `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
 const ymd = (d: Date) => d.toISOString().slice(0, 10).replace(/-/g, "");
 const addDays = (s: string, n: number) => {
   const d = new Date(Date.UTC(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8)));
@@ -56,28 +54,18 @@ export interface MacroData {
   fred: Record<string, { d: string; v: number }[]>; // weekly, d = YYYYMMDD (week label as FRED gives it)
 }
 
-async function ecosDaily(key: string, stat: string, item: string, start: string, end: string) {
-  const out: { d: string; v: number }[] = [];
-  const chunks: [string, string][] = [];
-  for (let y = +start.slice(0, 4); y <= +end.slice(0, 4); y += 3) {
-    const a = y === +start.slice(0, 4) ? start : `${y}0101`;
-    const b = `${Math.min(y + 2, +end.slice(0, 4))}1231`;
-    chunks.push([a, b > end ? end : b]);
-  }
-  const parts = await Promise.all(chunks.map(([a, b]) => ecosSearch(key, stat, "D", a, b, [item], 1200)));
-  for (const rows of parts) for (const r of rows) if (r.TIME && r.DATA_VALUE) out.push({ d: String(r.TIME), v: Number(r.DATA_VALUE) });
-  return out.filter((x) => Number.isFinite(x.v)).sort((a, b) => (a.d < b.d ? -1 : 1));
-}
+const daily = (rows: { TIME: string; DATA_VALUE: string }[]) =>
+  rows.map((r) => ({ d: r.TIME, v: Number(r.DATA_VALUE) })).filter((x) => Number.isFinite(x.v)).sort((a, b) => (a.d < b.d ? -1 : 1));
 
 export async function loadMacroData(keys: { ecos: string; fred: string }, start: string, end: string, need: Set<string>): Promise<MacroData> {
   const look = addDays(start, -420);
   const fredIds = [...need].filter((x) => x.startsWith("FRED:")).map((x) => x.slice(5));
   const [kospi, fx, rate, cliRows, ...fredRows] = await Promise.all([
-    ecosDaily(keys.ecos, "802Y001", "0001000", look < "19950103" ? "19950103" : look, end),
-    need.has("fx") ? ecosDaily(keys.ecos, "731Y001", "0000001", look, end) : Promise.resolve([]),
-    need.has("rate") ? ecosDaily(keys.ecos, "722Y001", "0101000", look < "19990506" ? "19990506" : look, end) : Promise.resolve([]),
-    need.has("cli") ? ecosSearch(keys.ecos, "901Y067", "M", look.slice(0, 6), end.slice(0, 6), ["I16E"], 1000) : Promise.resolve([]),
-    ...fredIds.map((id) => fredObservations(keys.fred, id, { start: iso(look), end: iso(end), frequency: "w", sort: "asc", limit: 5000 })),
+    macroEcosDaily(keys.ecos, "802Y001", "0001000", "KOSPI", look < "19950103" ? "19950103" : look, end).then(daily),
+    need.has("fx") ? macroEcosDaily(keys.ecos, "731Y001", "0000001", "원/달러", look, end).then(daily) : Promise.resolve([]),
+    need.has("rate") ? macroEcosDaily(keys.ecos, "722Y001", "0101000", "기준금리", look < "19990506" ? "19990506" : look, end).then(daily) : Promise.resolve([]),
+    need.has("cli") ? macroEcosMonthly(keys.ecos, "901Y067", "I16E", "경기선행지수", look, end) : Promise.resolve([]),
+    ...fredIds.map((id) => macroFredWeekly(keys.fred, id, look, end)),
   ]);
   const fred: MacroData["fred"] = {};
   fredIds.forEach((id, i) => (fred[id] = (fredRows[i] as { date: string; value: string }[]).map((o) => ({ d: o.date.replace(/-/g, ""), v: Number(o.value) })).filter((o) => Number.isFinite(o.v))));

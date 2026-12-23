@@ -6,6 +6,7 @@ import { buildInput, daySnap, shiftDays } from "@/lib/backtest/data";
 import { stats } from "@/lib/backtest/engine";
 import { monthEnds, runStrategy, signalNeeds, yearlyStats, type Recipe, type Signal, type StrategyResult } from "@/lib/backtest/strategy";
 import { resetStoreStats, storeFlush, storeForget, storeStats } from "@/lib/backtest/store";
+import { resetMacroStoreStats } from "@/lib/backtest/macrostore";
 
 const ymd = z.string().regex(/^\d{8}$/);
 const signalArg = z.object({
@@ -107,6 +108,7 @@ Paper research only.`,
         if (+a.end.slice(0, 4) - +a.start.slice(0, 4) > 5) return textResult("한 번에 5년 이내로 나눠서 요청해 주세요 (서버 시간 제한).");
         resetStoreStats();
         storeForget();
+        resetMacroStoreStats();
         const keys = { krx: resolveKrxKey(), dart: resolveDartKey(), ecos: resolveEcosKey(), fred: resolveFredKey(), fsc: optionalFscKey() };
         if (!(await isTradingDay(keys, a.start))) return textResult(`${a.start}은 거래일이 아닙니다. 거래일로 시작해 주세요.`);
         let uni = a.universe_dates;

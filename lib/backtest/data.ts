@@ -3,11 +3,10 @@
 //   KRX: one call per market per trading day (every listed issue in one answer)
 //   DART: corp codes, annual financials, industry codes, material-event filings
 //   FRED / ECOS: weekly US rates and spreads, KOSPI index, Korean base rate
-import { ecosSearch } from "@/lib/ecos";
 import { bizExtracts, themeOf, type CollectReport } from "./biz";
 import { isTheme, themeLabel, themesWith } from "./themes";
 import { assignKrics, isKrics, kricsAsOf, kricsLabel, KRICS_START, type KricsAssignReport, type KricsSnap } from "./krics";
-import { fredObservations } from "@/lib/fred";
+import { macroEcosDaily, macroFredWeekly } from "./macrostore";
 import { mapLimit } from "@/lib/krx";
 import type { EngineInput, Financials, MacroWeek, PrelimInput, StockInfo } from "./engine";
 import { corpCodes, dartCalls, dartJson, resetDartCalls } from "./dart";
@@ -605,14 +604,13 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
     // 4) macro
     const t3 = Date.now();
     const iso = (s: string) => `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
-    const fs = iso(shiftDays(o.start, -120));
     const fe = iso(o.end);
     const [dgs, hy, curve, kospiRows, rateRows] = await Promise.all([
-      fredObservations(keys.fred, "DGS10", { start: fs, end: fe, frequency: "w", sort: "asc", limit: 1000 }),
-      fredObservations(keys.fred, "BAMLH0A0HYM2", { start: fs, end: fe, frequency: "w", sort: "asc", limit: 1000 }),
-      fredObservations(keys.fred, "T10Y2Y", { start: fs, end: fe, frequency: "w", sort: "asc", limit: 1000 }),
-      ecosSearch(keys.ecos, "802Y001", "D", lookStart, o.end, ["0001000"], 1000),
-      ecosSearch(keys.ecos, "722Y001", "D", shiftDays(o.start, -200), o.end, ["0101000"], 1000),
+      macroFredWeekly(keys.fred, "DGS10", shiftDays(o.start, -120), o.end),
+      macroFredWeekly(keys.fred, "BAMLH0A0HYM2", shiftDays(o.start, -120), o.end),
+      macroFredWeekly(keys.fred, "T10Y2Y", shiftDays(o.start, -120), o.end),
+      macroEcosDaily(keys.ecos, "802Y001", "0001000", "KOSPI", lookStart, o.end),
+      macroEcosDaily(keys.ecos, "722Y001", "0101000", "기준금리", shiftDays(o.start, -200), o.end),
     ]);
     const mapF = (a: { date: string; value: string }[]) => new Map(a.map((x) => [x.date, Number(x.value)]));
     const H = mapF(hy);

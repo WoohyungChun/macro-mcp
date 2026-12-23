@@ -6,6 +6,7 @@ import { mapLimit } from "@/lib/krx";
 import { runBacktest } from "@/lib/backtest/engine";
 import { buildInput, macroCoverageNote, daySnap, sectorLabel, shiftDays, weekdays } from "@/lib/backtest/data";
 import { resetStoreStats, storeFlush, storeForget } from "@/lib/backtest/store";
+import { macroStoreNote, resetMacroStoreStats } from "@/lib/backtest/macrostore";
 import { kricsLabel } from "@/lib/backtest/krics";
 
 // Groups of target names whose 60-day daily returns correlate at or above `th` (linked pairs, union-find).
@@ -115,6 +116,7 @@ export function registerFundTools(server: McpServer) {
       try {
         resetStoreStats();
         storeForget();
+        resetMacroStoreStats();
         const keys = { krx: resolveKrxKey(), dart: resolveDartKey(), ecos: resolveEcosKey(), fred: resolveFredKey(), fsc: optionalFscKey() };
         const dec = date ?? kstToday();
         const yesterday = shiftDays(dec, -1);
@@ -210,6 +212,8 @@ export function registerFundTools(server: McpServer) {
         if (q) out.push(`재무: ${q.label} (적격 ${q.eligible} / 제외 ${q.excluded})`);
         const mnote = macroCoverageNote(report.macroCoverage);
         if (mnote) out.push(mnote);
+        const msNote = macroStoreNote();
+        if (msNote) out.push(msNote);
         out.push(`소요 시간 ${report.timings.total}초 · 공시 ${report.filings}건 반영`);
         out.push(`\n규칙은 fund_backtest 기본 실행과 같습니다. 모의 운용 참고 자료이며 투자 조언이 아닙니다.`);
         await storeFlush(15000);

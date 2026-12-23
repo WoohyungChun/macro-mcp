@@ -8,6 +8,7 @@ import { kricsLabel } from "@/lib/backtest/krics";
 import { scorecard, SCORE_ROWS } from "@/lib/backtest/metrics";
 import { runTrading } from "@/lib/backtest/trading";
 import { resetStoreStats, storeEnabled, storeFlush, storeForget, storeStats } from "@/lib/backtest/store";
+import { macroStoreNote, resetMacroStoreStats } from "@/lib/backtest/macrostore";
 
 const ymd = z.string().regex(/^\d{8}$/);
 const csv = (v: unknown) => {
@@ -76,6 +77,7 @@ export function registerBacktestTools(server: McpServer) {
       try {
         resetStoreStats();
         storeForget();
+        resetMacroStoreStats();
         const keys = { krx: resolveKrxKey(), dart: resolveDartKey(), ecos: resolveEcosKey(), fred: resolveFredKey(), fsc: optionalFscKey() };
         const { input, report } = await buildInput(keys, { start, end, universeDates: universe_dates, kospiN: kospi_n, kosdaqN: kosdaq_n, krxParallel: krx_parallel, eventBudgetMs: event_budget_sec * 1000, priceSource: price_source, prelim: prelim_test, krics: sector_scheme === "krics" || krics_test || combo_test, themes: theme_test, themeBudgetMs: 40000, themePatch: theme_patch ? JSON.parse(theme_patch) : undefined });
         const t = Date.now();
@@ -667,6 +669,8 @@ export function registerBacktestTools(server: McpServer) {
           out.push(`\n업종 코드: ${[...secs.keys()].map((s) => `${s}=${sectorLabel(s)}`).join(", ")}`);
         }
         out.push(`\n${storeLine}`);
+        const msNote = macroStoreNote();
+        if (msNote) out.push(msNote);
         out.push(`\n모의 백테스트이며 투자 조언이 아닙니다.`);
         return textResult(out.join("\n"));
       } catch (e) {

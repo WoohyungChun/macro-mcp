@@ -16,6 +16,8 @@ import {
   type MacroSignal,
 } from "@/lib/backtest/macroindex";
 import { yearlyStats } from "@/lib/backtest/strategy";
+import { macroStoreNote, resetMacroStoreStats } from "@/lib/backtest/macrostore";
+import { resetStoreStats, storeFlush, storeForget } from "@/lib/backtest/store";
 
 const ymd = z.string().regex(/^\d{8}$/);
 const signalArg = z.object({
@@ -76,8 +78,13 @@ compare_drop_one reruns the rule without each signal in turn. The fund's own bac
         const recipe: MacroRecipe = { signals, exposure: a.exposure ?? FUND_EXPOSURE, rebalance: a.rebalance, cost: a.cost };
         const keys = { ecos: resolveEcosKey(), fred: resolveFredKey() };
         const t0 = Date.now();
+        resetStoreStats();
+        storeForget();
+        resetMacroStoreStats();
         const D = await loadMacroData(keys, a.start, a.end, dataNeeds(signals));
+        await storeFlush(15000).catch(() => undefined);
         const loadSec = Math.round((Date.now() - t0) / 100) / 10;
+        const storeNote = macroStoreNote();
 
         const base = runMacroIndex(D, recipe, a.start, a.end);
         const avgExp = base.exposure.reduce((s, x) => s + x, 0) / base.exposure.length;
@@ -147,6 +154,7 @@ compare_drop_one reruns the rule without each signal in turn. The fund's own bac
           "```csv\n" + csv.join("\n") + "\n```",
           "",
           `자료 시작: ${dataLine} · 자료 준비 ${loadSec}초`,
+          ...(storeNote ? [storeNote] : []),
           "배당 없는 가격지수, 현금 수익 0%로 단순화했습니다. 모의 연구이며 투자 조언이 아닙니다.",
         ].join("\n");
         return textResult(text);
