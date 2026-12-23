@@ -9,7 +9,7 @@ import { isTheme, themeLabel, themesWith } from "./themes";
 import { assignKrics, isKrics, kricsAsOf, kricsLabel, KRICS_START, type KricsAssignReport, type KricsSnap } from "./krics";
 import { fredObservations } from "@/lib/fred";
 import { mapLimit } from "@/lib/krx";
-import type { EngineInput, Financials, MacroWeek, StockInfo } from "./engine";
+import type { EngineInput, Financials, MacroWeek, PrelimInput, StockInfo } from "./engine";
 import { corpCodes, dartCalls, dartJson, resetDartCalls } from "./dart";
 import { corpEvents, type EventStats } from "./events";
 
@@ -423,6 +423,8 @@ export interface BuildOptions {
   themes?: boolean; // also give every stock its business theme from its annual reports (사업의 내용)
   themeBudgetMs?: number; // time allowed for downloading annual reports that are not stored yet
   themePatch?: Record<string, Record<string, number | string>>; // changes to the theme dictionary
+  lookbackDays?: number; // calendar days of prices loaded before start (default 200; longer for 12-month signals)
+  dart?: "full" | "sector" | "none"; // DART data to load: everything (default), industry codes only, or nothing
 }
 export interface BuildReport {
   timings: Record<string, number>;
@@ -491,7 +493,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
 
   // 2)-4) prices, DART and macro are independent, so they run at the same time
   // ~135 trading days back: 6-month sector momentum and 120-day clusters (공공데이터포털 prices start 2020-01-02)
-  const wantLook = shiftDays(o.start, -200);
+  const wantLook = shiftDays(o.start, -(o.lookbackDays ?? 200));
   const lookStart = keys.fsc && src !== "krx" && src !== "marcap" && wantLook < FSC_FIRST_DATE && o.start >= FSC_FIRST_DATE ? FSC_FIRST_DATE : wantLook;
   const pricesStage = async () => {
     // 2) prices for every weekday from the lookback start (holidays come back empty)
@@ -566,8 +568,19 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
   const dartStage = async () => {
     // 3) DART: corp codes, financials, sectors, filings
     const t2 = Date.now();
+    const mode = o.dart ?? "full";
+    const none = { fin: { periods: [] as EngineInput["financials"], missing: {} as Record<string, string[]>, carried: {} as Record<string, number> }, events: [] as EngineInput["events"], eventStats: { listed: 0, kept: 0, holderChecked: 0, contractChecked: 0, contractUnknown: 0, contractSkipped: 0, byKey: {} } as EventStats, prelims: [] as PrelimInput[] };
+    if (mode === "none") {
+      lap("dart", t2);
+      return { ...none, sec: {} as Record<string, string> };
+    }
     const cmap = await corpCodes(keys.dart);
     const corps = allCodes.filter((c) => cmap.has(c)).map((c) => ({ code: c, corp: cmap.get(c)! }));
+    if (mode === "sector") {
+      const sec = await sectors(keys.dart, corps);
+      lap("dart", t2);
+      return { ...none, sec };
+    }
     const [fin, sec, ev] = await Promise.all([
       quarterlyFinancials(keys.dart, corps, o.start, o.end),
       sectors(keys.dart, corps),
