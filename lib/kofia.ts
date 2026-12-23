@@ -4,6 +4,7 @@
 //  - credit: 신용공여 잔고 추이 (getGrantingOfCreditBalanceInfo) — 신용거래융자, 신용거래대주, 예탁증권 담보융자 (원)
 //  - funds:  증시자금 추이 (getSecuritiesMarketTotalCapitalInfo) — 투자자예탁금 등
 // Field names are passed through as the API returns them. endBasDt is exclusive ("미만").
+import { getRows, type SeriesSpec } from "@/lib/backtest/macrostore";
 
 const BASE = "https://apis.data.go.kr/1160100/service/GetKofiaStatisticsInfoService";
 export const KOFIA_OPS = {
@@ -95,4 +96,31 @@ export async function kofiaEarliest(key: string, kind: KofiaKind, fromYear = 199
     }
   }
   return `${year}`;
+}
+
+// Stored version: rows kept on Vercel Blob by date (macrostore), whole API item per day as JSON, topped up with
+// new days. Falls back to the API alone without a store.
+
+function kofiaSpec(key: string, kind: KofiaKind): SeriesSpec {
+  return {
+    id: `KOFIA-${kind}`,
+    label: KOFIA_OPS[kind].label,
+    key: (d) => d,
+    overlapDays: 10,
+    fetch: async (a, b) => {
+      const { items } = await kofiaRows(key, kind, a, b, 20000);
+      const byDay = new Map<string, KofiaItem[]>();
+      for (const it of items) {
+        const d = it.basDt ?? "";
+        if (!d) continue;
+        byDay.set(d, [...(byDay.get(d) ?? []), it]);
+      }
+      return [...byDay.entries()].map(([d, list]) => [d, JSON.stringify(list)] as [string, string]);
+    },
+  };
+}
+
+export async function kofiaRowsStored(key: string, kind: KofiaKind, start: string, end: string): Promise<KofiaItem[]> {
+  const rows = await getRows(kofiaSpec(key, kind), start, end);
+  return rows.flatMap(([, v]) => JSON.parse(v) as KofiaItem[]);
 }

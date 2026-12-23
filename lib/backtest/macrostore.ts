@@ -137,7 +137,7 @@ export function macroStoreNote(): string | null {
 // Syncs of one series run one after another within an instance, so parallel callers never overwrite each other's rows.
 const locks = new Map<string, Promise<unknown>>();
 
-async function getRows(spec: SeriesSpec, start: string, end: string): Promise<Row[]> {
+export async function getRows(spec: SeriesSpec, start: string, end: string): Promise<Row[]> {
   const pick = (rows: Row[]) => rows.filter((r) => spec.key(r[0]) >= start && spec.key(r[0]) <= end);
   if (!storeEnabled()) {
     const rows = await spec.fetch(start, end > kstToday() ? kstToday() : end);
