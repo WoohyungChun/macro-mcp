@@ -1,6 +1,9 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { resolveKrxKey } from "@/lib/context";
+import { optionalFscKey, resolveKrxKey } from "@/lib/context";
+import { FSC_FIRST_DATE, fscDay } from "@/lib/backtest/fsc";
+import type { DaySnap } from "@/lib/backtest/marcap";
+import { storeFlush } from "@/lib/backtest/store";
 import { errorResult, mdTable, textResult } from "@/lib/http";
 import {
   findIssue,
@@ -172,57 +175,122 @@ function weekdaysBetween(start: string, end: string): string[] {
   return out;
 }
 
+// ---------- stored daily prices (공공데이터포털, kept on Vercel Blob by the backtest)
+// fund_backtest already stores every day of both markets (close, open, market cap) from 2020-01-02.
+// The tools below read those days first and ask KRX only for days the store cannot give
+// (recent days not yet published there, or when no fsc_key is set).
+const ageDays = (d: string) => (Date.now() - Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8))) / 86400000;
+type DayFrom = { from: "fsc"; snap: DaySnap } | { from: "krx"; rows: KrxRow[] } | { from: "holiday" };
+async function priceDay(krxKey: string, fscKey: string | undefined, market: KrxMarket, date: string, source: "auto" | "krx"): Promise<DayFrom> {
+  if (source === "auto" && fscKey && date >= FSC_FIRST_DATE) {
+    const f = await fscDay(fscKey, date);
+    if (f !== "empty") return { from: "fsc", snap: f[market] };
+    // Empty: a holiday, unless the day is so recent that 공공데이터포털 has not published it yet.
+    if (ageDays(date) > 6) return { from: "holiday" };
+  }
+  const rows = await krxDaily(krxKey, market, date);
+  return rows.length ? { from: "krx", rows } : { from: "holiday" };
+}
+const maxDateArg = z
+  .string()
+  .regex(/^\d{8}$/)
+  .optional()
+  .describe("Optional: refuse any date after this one (YYYYMMDD), e.g. to keep a holdout period locked");
+const sourceArg = z
+  .enum(["auto", "krx"])
+  .default("auto")
+  .describe("auto (default): stored 공공데이터포털 days first (needs fsc_key), KRX for the rest; krx: KRX only");
+
 export function registerKrxTools(server: McpServer) {
   server.registerTool(
     "krx_daily_closes",
     {
-      title: "여러 종목 일별 종가 표 (KRX, 백테스트용)",
+      title: "여러 종목 일별 종가 표 (저장분 우선, 백테스트용)",
       description: `Daily closing prices for many stocks of ONE market over a date range, as a compact CSV
 (one row per trading day, one column per stock code). Meant for backtests and custom analysis.
+Past days come from the server's store of 공공데이터포털 daily prices (the same data fund_backtest uses) when
+fsc_key is set, so repeated requests cost no calls to KRX; days not stored yet are fetched once and stored.
+Recent days that 공공데이터포털 has not published yet (it publishes the next business day after 1 PM) come from KRX.
 Holidays (no data) are skipped; a blank cell means the stock had no trade or was not listed that day.
 Args:
   - market: KOSPI or KOSDAQ (call once per market)
   - codes: 6-character stock codes (digits, or digits and capital letters for newer listings such as 0126Z0), up to 60
-  - start, end: YYYYMMDD; at most 80 weekdays per call (split longer periods)
-  - field (optional): close (default), open (opening price) or mktcap (market cap in KRW)`,
+  - start, end: YYYYMMDD; at most 260 weekdays per call with stored prices, 80 when only KRX is used
+  - field (optional): close (default), open (opening price) or mktcap (market cap in KRW)
+  - source (optional): auto (default) or krx
+  - max_date (optional): refuse a request that reaches past this date (for locked holdout periods)`,
       inputSchema: {
         market: marketArg,
         codes: z.array(z.string().regex(/^[0-9A-Z]{6}$/)).min(1).max(60),
         start: z.string().regex(/^\d{8}$/),
         end: z.string().regex(/^\d{8}$/),
         field: z.enum(["close", "open", "mktcap"]).default("close"),
+        source: sourceArg,
+        max_date: maxDateArg,
         api_key: keyArg,
       },
       annotations: RO,
     },
-    async ({ market, codes, start, end, field, api_key }) => {
+    async ({ market, codes, start, end, field, source, max_date, api_key }) => {
       try {
         const key = resolveKrxKey(api_key);
+        const fscKey = optionalFscKey();
         if (start > end) return textResult("start가 end보다 늦습니다.");
-        const dates = weekdaysBetween(start, end);
-        if (dates.length > 80) {
-          return textResult(`요청 기간이 평일 ${dates.length}일입니다. 한 번에 80일 이내로 나눠서 요청해 주세요.`);
+        if (max_date && end > max_date) {
+          return textResult(`요청이 max_date(${max_date})를 넘습니다 (end ${end}). 잠긴 기간의 시세는 주지 않습니다. end를 ${max_date} 이전으로 줄여 주세요.`);
         }
-        const perDay = await mapLimit(dates, 10, async (d) => ({ d, rows: await krxDaily(key, market, d) }));
+        const dates = weekdaysBetween(start, end);
+        const stored = source === "auto" && !!fscKey;
+        const limit = stored ? 260 : 80;
+        if (dates.length > limit) {
+          return textResult(`요청 기간이 평일 ${dates.length}일입니다. 한 번에 ${limit}일 이내로 나눠서 요청해 주세요.`);
+        }
+        const perDay = await mapLimit(dates, 10, async (d) => ({ d, day: await priceDay(key, fscKey, market, d, source) }));
+        await storeFlush(15000).catch(() => undefined);
         const lines = [["date", ...codes].join(",")];
         let tradingDays = 0;
+        let fromFsc = 0;
+        let fromKrx = 0;
         const missing = new Set(codes);
-        for (const { d, rows } of perDay) {
-          if (!rows.length) continue;
+        for (const { d, day } of perDay) {
+          if (day.from === "holiday") continue;
           tradingDays++;
-          const map = new Map(rows.map((r) => [r.ISU_CD, r]));
-          const cells = codes.map((c) => {
-            const r = map.get(c);
-            if (!r) return "";
-            missing.delete(c);
-            const v = num(field === "mktcap" ? r.MKTCAP : field === "open" ? r.TDD_OPNPRC : r.TDD_CLSPRC);
-            return Number.isFinite(v) && v > 0 ? String(Math.round(v)) : "";
-          });
+          let cells: string[];
+          if (day.from === "fsc") {
+            fromFsc++;
+            const s = day.snap;
+            const idx = new Map(s.code.map((c, i) => [c, i]));
+            const arr = field === "mktcap" ? s.cap : field === "open" ? s.open : s.close;
+            cells = codes.map((c) => {
+              const i = idx.get(c);
+              if (i === undefined) return "";
+              missing.delete(c);
+              const v = arr ? arr[i] : NaN;
+              return Number.isFinite(v) && v > 0 ? String(Math.round(v)) : "";
+            });
+          } else {
+            fromKrx++;
+            const map = new Map(day.rows.map((r) => [r.ISU_CD, r]));
+            cells = codes.map((c) => {
+              const r = map.get(c);
+              if (!r) return "";
+              missing.delete(c);
+              const v = num(field === "mktcap" ? r.MKTCAP : field === "open" ? r.TDD_OPNPRC : r.TDD_CLSPRC);
+              return Number.isFinite(v) && v > 0 ? String(Math.round(v)) : "";
+            });
+          }
           lines.push([d, ...cells].join(","));
         }
         const note = missing.size ? `\n\n${market}에서 찾지 못한 코드: ${[...missing].join(", ")}` : "";
+        const src = [
+          fromFsc ? `공공데이터포털 금융위원회_주식시세정보 ${fromFsc}일 (서버 저장분 우선)` : "",
+          fromKrx ? `한국거래소 KRX Open API ${fromKrx}일` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        const hint = !fscKey && source === "auto" ? "\n커넥터 URL에 fsc_key가 없어 KRX에서만 받았습니다. fsc_key를 넣으면 저장분을 씁니다." : "";
         return textResult(
-          `## ${market} 일별 ${field === "mktcap" ? "시가총액" : field === "open" ? "시가" : "종가"} (${start}~${end}, 거래일 ${tradingDays}일)\n\n\`\`\`csv\n${lines.join("\n")}\n\`\`\`${note}\n\n출처: 한국거래소 KRX Open API`
+          `## ${market} 일별 ${field === "mktcap" ? "시가총액" : field === "open" ? "시가" : "종가"} (${start}~${end}, 거래일 ${tradingDays}일)\n\n\`\`\`csv\n${lines.join("\n")}\n\`\`\`${note}\n\n출처: ${src || "-"}${hint}`
         );
       } catch (e) {
         return errorResult(e);
@@ -346,25 +414,61 @@ Args:
   - market: KOSPI or KOSDAQ
   - sort: up | down | value | mktcap
   - date (optional, YYYYMMDD): defaults to the latest published trading day
-  - limit (default 20)`,
+  - limit (default 20)
+  - source (optional): auto (default) ranks a past day (older than about a week) by market cap or change from the
+    server's stored 공공데이터포털 prices when fsc_key is set (no traded value there; sort=value always uses KRX); krx = KRX only
+  - max_date (optional): refuse a date after this one (for locked holdout periods)`,
       inputSchema: {
         market: marketArg,
         sort: z.enum(["up", "down", "value", "mktcap"]).default("value"),
         date: z.string().regex(/^\d{8}$/).optional(),
         limit: z.number().int().min(5).max(50).default(20),
+        source: sourceArg,
+        max_date: maxDateArg,
         api_key: keyArg,
       },
       annotations: RO,
     },
-    async ({ market, sort, date, limit, api_key }) => {
+    async ({ market, sort, date, limit, source, max_date, api_key }) => {
       try {
         const key = resolveKrxKey(api_key);
+        const fscKey = optionalFscKey();
+        if (max_date && date && date > max_date) {
+          return textResult(`date(${date})가 max_date(${max_date})를 넘습니다. 잠긴 기간의 시세는 주지 않습니다.`);
+        }
+        const label = { up: "상승률 상위", down: "하락률 상위", value: "거래대금 상위", mktcap: "시가총액 상위" }[sort];
+        // A past day ranked by market cap or change: the stored 공공데이터포털 day has everything needed
+        // (it has no traded value, so sort=value always asks KRX).
+        if (date && sort !== "value" && source === "auto" && fscKey && date >= FSC_FIRST_DATE && ageDays(date) > 6) {
+          const day = await priceDay(key, fscKey, market, date, source);
+          await storeFlush(15000).catch(() => undefined);
+          if (day.from === "holiday") return textResult(`${market} ${date}: 데이터가 없습니다 (휴장일).`);
+          if (day.from === "fsc") {
+            const s = day.snap;
+            const chg = (i: number) => (s.base[i] > 0 ? (s.close[i] / s.base[i] - 1) * 100 : NaN);
+            const k = (i: number) => (sort === "up" ? chg(i) : sort === "down" ? -chg(i) : s.cap[i]);
+            const order = s.code
+              .map((_, i) => i)
+              .filter((i) => Number.isFinite(k(i)))
+              .sort((a, b) => k(b) - k(a))
+              .slice(0, limit);
+            const table = mdTable(
+              ["종목", "코드", "종가", "등락률", "거래대금", "시가총액"],
+              order.map((i) => [s.name[i], s.code[i], won(s.close[i]), pct(chg(i), 2), "-", jo(s.cap[i])])
+            );
+            return textResult(
+              `## ${market} ${label} (${date})\n\n${table}\n\n출처: 공공데이터포털 금융위원회_주식시세정보 (서버 저장분 우선, 거래대금 없음)`
+            );
+          }
+        }
         const { date: d, rows } = await latestTradingDay(key, market, date);
         if (!rows.length) return textResult(`${market} ${d}: 데이터가 없습니다 (휴장일이거나 아직 공개 전).`);
+        if (max_date && d > max_date) {
+          return textResult(`최신 거래일(${d})이 max_date(${max_date})를 넘습니다. date를 ${max_date} 이전으로 넣어 주세요.`);
+        }
         const k = (r: KrxRow) =>
           sort === "up" ? num(r.FLUC_RT) : sort === "down" ? -num(r.FLUC_RT) : sort === "value" ? num(r.ACC_TRDVAL) : num(r.MKTCAP);
         const sorted = rows.filter((r) => Number.isFinite(k(r))).sort((a, b) => k(b) - k(a)).slice(0, limit);
-        const label = { up: "상승률 상위", down: "하락률 상위", value: "거래대금 상위", mktcap: "시가총액 상위" }[sort];
         const table = mdTable(
           ["종목", "코드", "종가", "등락률", "거래대금", "시가총액"],
           sorted.map((r) => [r.ISU_NM, r.ISU_CD, won(num(r.TDD_CLSPRC)), pct(num(r.FLUC_RT), 2), eok(num(r.ACC_TRDVAL)), jo(num(r.MKTCAP))])
