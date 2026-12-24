@@ -61,12 +61,24 @@ async function readBlob(path: string, fresh: boolean): Promise<Uint8Array | null
 async function writeObject(path: string, body: Uint8Array): Promise<void> {
   const R = r2();
   if (R) {
-    const res = await R.client.fetch(`${R.base}/${path}`, {
-      method: "PUT",
-      body: Buffer.from(body),
-      headers: { "content-type": "application/gzip" },
-      signal: AbortSignal.timeout(60000),
-    });
+    // Sign the headers only and send the bytes ourselves, re-signing on each try. aws4fetch's own fetch retries
+    // 429/5xx by resending a Request whose body stream may already be used, which R2 refuses (HTTP 411).
+    let res: Response | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt) await new Promise((r) => setTimeout(r, 500 * 2 ** attempt));
+      const signed = await R.client.sign(`${R.base}/${path}`, {
+        method: "PUT",
+        headers: { "content-type": "application/gzip", "x-amz-content-sha256": "UNSIGNED-PAYLOAD" },
+      });
+      res = await fetch(signed.url, {
+        method: "PUT",
+        headers: signed.headers, // a Buffer body makes fetch send Content-Length itself
+        body: Buffer.from(body),
+        signal: AbortSignal.timeout(60000),
+      });
+      if (res.ok || (res.status !== 429 && res.status < 500)) break;
+    }
+    res = res!;
     if (!res.ok) throw new Error(`R2 저장 HTTP ${res.status}`);
     return;
   }
