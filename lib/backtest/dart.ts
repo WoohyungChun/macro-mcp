@@ -20,6 +20,15 @@ export function resetDartCalls() {
   dartCalls = 0;
 }
 
+// Hard stop for one tool run: past it, DART requests fail at once instead of waiting on slow answers, so the run
+// can store what it has and return before the server's time limit. Infinity = no limit.
+let stopAt = Infinity;
+export function setDartStop(t: number) {
+  stopAt = t;
+}
+export const dartStopAt = () => stopAt;
+export const DART_STOPPED = "DART 시간 제한(이번 실행)";
+
 // Answers that no longer change are kept in the persistent store: filing lists whose window ended before yesterday
 // (filings keep their filing date, so a past day's list does not change; a day is final from 21:00 KST the next day),
 // company profiles, and filed financial statements (only when DART returned data).
@@ -49,9 +58,10 @@ async function dartFetch(path: string, params: Record<string, string>, key: stri
   for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
   let lastErr = "";
   for (let attempt = 0; attempt < 3; attempt++) {
+    if (Date.now() > stopAt) throw new Error(DART_STOPPED);
     try {
       await dartPace();
-      const res = await fetch(u.toString(), { signal: AbortSignal.timeout(25000) });
+      const res = await fetch(u.toString(), { signal: AbortSignal.timeout(Math.max(2000, Math.min(25000, stopAt - Date.now()))) });
       const obj = JSON.parse(await res.text()) as Record<string, unknown>;
       const st = String(obj.status ?? "");
       if (st === "000" || st === "013") return obj; // 013 = no data

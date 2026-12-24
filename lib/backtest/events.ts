@@ -5,7 +5,7 @@
 //   ref     – recorded for reference only
 import { strFromU8, unzipSync } from "fflate";
 import { mapLimit } from "@/lib/krx";
-import { DART, dartJson, dartPace } from "./dart";
+import { DART, dartJson, dartPace, dartStopAt } from "./dart";
 import { storeGet, storeSet } from "./store";
 import type { FilingEvent } from "./engine";
 
@@ -140,7 +140,7 @@ export async function docText(key: string, rcept: string): Promise<string | null
   let t: string | null = null;
   try {
     await dartPace();
-    const res = await fetch(`${DART}/document.xml?crtfc_key=${encodeURIComponent(key)}&rcept_no=${rcept}`, { signal: AbortSignal.timeout(20000) });
+    const res = await fetch(`${DART}/document.xml?crtfc_key=${encodeURIComponent(key)}&rcept_no=${rcept}`, { signal: AbortSignal.timeout(Math.max(2000, Math.min(20000, dartStopAt() - Date.now()))) });
     const buf = new Uint8Array(await res.arrayBuffer());
     if (buf[0] === 0x50 && buf[1] === 0x4b) {
       t = Object.values(unzipSync(buf))
@@ -256,6 +256,7 @@ export interface EventStats {
   prelimSkipped?: number;
   listJobs?: number; // company-year filing searches asked for
   listSkipped?: number; // of those, not fetched (time limit or DART error): the run is incomplete
+  holderSkipped?: number; // companies whose 5% holding reports could not be read
 }
 
 // Fills pts for holder / contract filings. Contracts stop being read after the deadline.
@@ -266,7 +267,7 @@ async function resolveDetails(key: string, rows: Classified[], deadline: number,
     try {
       await holderRows(key, corp);
     } catch {
-      /* left unresolved */
+      st.holderSkipped = (st.holderSkipped ?? 0) + 1; // left unresolved
     }
   });
   for (const r of holders) {
@@ -282,14 +283,24 @@ async function resolveDetails(key: string, rows: Classified[], deadline: number,
     else r.rule = { ...r.rule, kind: "ref" };
   }
   const contracts = rows.filter((r) => r.rule.detail === "contract");
+  const stop = Math.min(deadline, dartStopAt() - 5000);
   await mapLimit(contracts, 8, async (r) => {
-    if (Date.now() > deadline) {
+    if (Date.now() > stop) {
       st.contractSkipped++;
       r.rule = { ...r.rule, kind: "ref" };
       r.note = "비율 미확인(시간 제한)";
       return;
     }
     const v = await contractRatio(key, r.rcept_no);
+    if (v === null && Date.now() > stop) {
+      // cut off by the run's time limit, not an unreadable filing: count as skipped so the run asks for another
+      docCache.delete(r.rcept_no);
+      textCache.delete(r.rcept_no);
+      st.contractSkipped++;
+      r.rule = { ...r.rule, kind: "ref" };
+      r.note = "비율 미확인(시간 제한)";
+      return;
+    }
     st.contractChecked++;
     if (v === null) {
       st.contractUnknown++;
@@ -367,7 +378,7 @@ export async function corpEvents(
   // Past windows are asked per company and per calendar year (whole years, so the bounds are the same in every run
   // and each company-year is stored once and reused by any later window: one year, several years, other universes).
   // The year that reaches into the last month or so ends the day before cutMonth.
-  const listDeadline = t0 + Math.min(budgetMs + 20000, 130000);
+  const listDeadline = Math.min(t0 + Math.min(budgetMs + 20000, 130000), dartStopAt() - 15000);
   const perCorp = async (bgn: string, end: string) => {
     const chunks: [string, string][] = [];
     for (let y = +bgn.slice(0, 4); y <= +end.slice(0, 4); y++) {
