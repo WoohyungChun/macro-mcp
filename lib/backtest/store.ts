@@ -80,11 +80,11 @@ async function writeObject(path: string, body: Uint8Array): Promise<void> {
   });
 }
 
-type Bucket = { data: Record<string, unknown>; dirty: boolean; added: number; readFailed?: boolean };
+type Bucket = { data: Record<string, unknown>; dirty: boolean; added: number; readFailed?: boolean; writing?: boolean };
 const buckets = new Map<string, Promise<Bucket>>();
-export const storeStats = { bucketsRead: 0, hits: 0, misses: 0, written: 0, writeErrors: 0, migrated: 0, lastError: "" };
+export const storeStats = { bucketsRead: 0, hits: 0, misses: 0, written: 0, writeErrors: 0, migrated: 0, pending: 0, lastError: "" };
 export function resetStoreStats() {
-  Object.assign(storeStats, { bucketsRead: 0, hits: 0, misses: 0, written: 0, writeErrors: 0, migrated: 0, lastError: "" });
+  Object.assign(storeStats, { bucketsRead: 0, hits: 0, misses: 0, written: 0, writeErrors: 0, migrated: 0, pending: 0, lastError: "" });
 }
 
 // Where a blob can be read. Listing the store is an "advanced" Blob operation (the Hobby plan allows 2,000 a month,
@@ -202,36 +202,46 @@ export async function storeSet(name: string, key: string, value: unknown): Promi
 // Write every changed bucket. Call at the end of a tool run; gives up after maxMs (unwritten entries are fetched again next time).
 export async function storeFlush(maxMs = 30000): Promise<void> {
   if (!storeEnabled()) return;
-  const jobs: Promise<void>[] = [];
+  const t0 = Date.now();
+  // Smallest buckets first, a few at a time, so each run finishes some writes within its time instead of starting
+  // every upload at once and finishing none (a first R2 run copies many large buckets over from Blob).
+  const dirty: [string, Bucket][] = [];
   for (const [name, p] of buckets) {
-    jobs.push(
-      (async () => {
-        const b = await p;
-        if (!b.dirty || b.readFailed) return;
-        try {
-          const m = mergers.get(name);
-          if (m) {
-            const remote = await readFresh(name);
-            if (remote) {
-              const merged: Record<string, unknown> = { ...remote, ...b.data };
-              for (const [k, f] of m) merged[k] = remote[k] === undefined ? b.data[k] : f(remote[k], b.data[k]);
-              b.data = merged;
-            }
-          }
-          const body = gzipSync(strToU8(JSON.stringify(b.data)), { level: 6 });
-          await writeObject(`${PREFIX}${name}.json.gz`, body);
-          b.dirty = false;
-          b.added = 0;
-          mergers.delete(name);
-          storeStats.written++;
-        } catch (e) {
-          storeStats.writeErrors++;
-          storeStats.lastError = `저장 실패 ${name}: ${e instanceof Error ? e.message : String(e)}`;
-        }
-      })()
-    );
+    const b = await p;
+    if (b.dirty && !b.readFailed && !b.writing) dirty.push([name, b]);
   }
-  await Promise.race([Promise.allSettled(jobs), new Promise((r) => setTimeout(r, maxMs))]);
+  dirty.sort((a, b) => Object.keys(a[1].data).length - Object.keys(b[1].data).length);
+  let next = 0;
+  const worker = async () => {
+    while (next < dirty.length && Date.now() - t0 < maxMs - 3000) {
+      const [name, b] = dirty[next++];
+      b.writing = true;
+      try {
+        const m = mergers.get(name);
+        if (m) {
+          const remote = await readFresh(name);
+          if (remote) {
+            const merged: Record<string, unknown> = { ...remote, ...b.data };
+            for (const [k, f] of m) merged[k] = remote[k] === undefined ? b.data[k] : f(remote[k], b.data[k]);
+            b.data = merged;
+          }
+        }
+        const body = gzipSync(strToU8(JSON.stringify(b.data)), { level: 6 });
+        await writeObject(`${PREFIX}${name}.json.gz`, body);
+        b.dirty = false;
+        b.added = 0;
+        mergers.delete(name);
+        storeStats.written++;
+      } catch (e) {
+        storeStats.writeErrors++;
+        storeStats.lastError = `저장 실패 ${name}: ${e instanceof Error ? e.message : String(e)}`;
+      } finally {
+        b.writing = false;
+      }
+    }
+  };
+  await Promise.race([Promise.allSettled([worker(), worker(), worker()]), new Promise((r) => setTimeout(r, maxMs))]);
+  storeStats.pending = dirty.filter(([, b]) => b.dirty).length;
   if (!r2() && !(await directBase())) urls = null; // Blob list mode: new blobs appear only in a new list
 }
 
