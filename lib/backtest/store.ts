@@ -61,10 +61,19 @@ async function readBlob(path: string, fresh: boolean): Promise<Uint8Array | null
 async function writeObject(path: string, body: Uint8Array): Promise<void> {
   const R = r2();
   if (R) {
-    const res = await R.client.fetch(`${R.base}/${path}`, {
+    // Sign the headers only, then send the bytes ourselves with an explicit length: a signed Request object carries
+    // its body as a stream, which Node may send without Content-Length, and R2 refuses that (HTTP 411).
+    const signed = await R.client.sign(`${R.base}/${path}`, {
       method: "PUT",
+      headers: {
+        "content-type": "application/gzip",
+        "x-amz-content-sha256": "UNSIGNED-PAYLOAD",
+      },
+    });
+    const res = await fetch(signed.url, {
+      method: "PUT",
+      headers: signed.headers, // a Buffer body makes fetch send Content-Length itself
       body: Buffer.from(body),
-      headers: { "content-type": "application/gzip" },
       signal: AbortSignal.timeout(60000),
     });
     if (!res.ok) throw new Error(`R2 저장 HTTP ${res.status}`);
