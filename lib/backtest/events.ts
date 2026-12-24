@@ -254,6 +254,8 @@ export interface EventStats {
   prelimRead?: number;
   prelimParsed?: number;
   prelimSkipped?: number;
+  listJobs?: number; // company-year filing searches asked for
+  listSkipped?: number; // of those, not fetched (time limit or DART error): the run is incomplete
 }
 
 // Fills pts for holder / contract filings. Contracts stop being read after the deadline.
@@ -360,23 +362,41 @@ export async function corpEvents(
 ): Promise<{ events: FilingEvent[]; stats: EventStats; prelims: Prelim[] }> {
   const t0 = Date.now();
   const st: EventStats = { listed: 0, kept: 0, holderChecked: 0, contractChecked: 0, contractUnknown: 0, contractSkipped: 0, byKey: {}, prelimRead: 0, prelimParsed: 0, prelimSkipped: 0 };
-  const perCorp = (bgn: string, end: string) =>
-    mapLimit(corps, 8, async (c) => {
+  const t = kstToday();
+  const cutMonth = ymd(new Date(Date.UTC(+t.slice(0, 4), +t.slice(4, 6) - 2, 1))); // first day of last month
+  // Past windows are asked per company and per calendar year (whole years, so the bounds are the same in every run
+  // and each company-year is stored once and reused by any later window: one year, several years, other universes).
+  // The year that reaches into the last month or so ends the day before cutMonth.
+  const listDeadline = t0 + Math.min(budgetMs + 20000, 130000);
+  const perCorp = async (bgn: string, end: string) => {
+    const chunks: [string, string][] = [];
+    for (let y = +bgn.slice(0, 4); y <= +end.slice(0, 4); y++) {
+      const ce = `${y}1231` < cutMonth ? `${y}1231` : end;
+      chunks.push([`${y}0101`, ce]);
+    }
+    const jobs = corps.flatMap((c) => chunks.map(([b, e]) => ({ c, b, e })));
+    const got = await mapLimit(jobs, 8, async ({ c, b, e }) => {
+      if (Date.now() > listDeadline) {
+        st.listSkipped = (st.listSkipped ?? 0) + 1;
+        return [] as RawFiling[];
+      }
       try {
-        return await listPages(key, { corp_code: c.corp, bgn_de: bgn, end_de: end }, 2);
-      } catch (e) {
-        if (e instanceof Error && e.message.startsWith("DART 인증")) throw e;
+        return await listPages(key, { corp_code: c.corp, bgn_de: b, end_de: e }, 2);
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("DART 인증")) throw err;
+        st.listSkipped = (st.listSkipped ?? 0) + 1;
         return [] as RawFiling[];
       }
     });
-  const t = kstToday();
-  const cutMonth = ymd(new Date(Date.UTC(+t.slice(0, 4), +t.slice(4, 6) - 2, 1))); // first day of last month
+    st.listJobs = (st.listJobs ?? 0) + jobs.length;
+    return got.map((l) => l.filter((r) => r.rcept_dt >= bgn && r.rcept_dt <= end));
+  };
   let lists: RawFiling[][];
   if (to < cutMonth) lists = await perCorp(from, to);
   else {
     const corpSet = new Set(corps.map((c) => c.corp));
     const recent = (await dailyMarketLists(key, from > cutMonth ? from : cutMonth, to)).filter((r) => corpSet.has(r.corp_code));
-    const older = from < cutMonth ? (await perCorp(`${from.slice(0, 6)}01`, addDays(cutMonth, -1))).map((l) => l.filter((r) => r.rcept_dt >= from)) : [];
+    const older = from < cutMonth ? await perCorp(from, addDays(cutMonth, -1)) : [];
     lists = [...older, recent];
   }
   const codeOf = new Map(corps.map((c) => [c.corp, c.code]));
