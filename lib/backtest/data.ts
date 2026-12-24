@@ -9,7 +9,7 @@ import { assignKrics, isKrics, kricsAsOf, kricsLabel, KRICS_START, type KricsAss
 import { macroEcosDaily, macroFredWeekly } from "./macrostore";
 import { mapLimit } from "@/lib/krx";
 import type { EngineInput, Financials, MacroWeek, PrelimInput, StockInfo } from "./engine";
-import { corpCodes, dartCalls, dartJson, resetDartCalls } from "./dart";
+import { corpCodes, dartCalls, dartJson, resetDartCalls, setDartStop } from "./dart";
 import { storeFlush, storeGet, storeSet } from "./store";
 import { corpEvents, type EventStats } from "./events";
 
@@ -436,6 +436,7 @@ export interface BuildOptions {
   start: string;
   end: string;
   universeDates: string[];
+  dartStopMs?: number; // stop DART requests this long after the run starts (default 165 s)
   kospiN: number;
   kosdaqN: number;
   krxParallel?: number;
@@ -474,9 +475,19 @@ export interface BuildReport {
 }
 
 export async function buildInput(keys: { krx: string; dart: string; ecos: string; fred: string; fsc?: string }, o: BuildOptions) {
+  try {
+    return await buildInputInner(keys, o);
+  } finally {
+    setDartStop(Infinity); // other tools on this server instance (dart_events, ...) keep no limit
+  }
+}
+
+async function buildInputInner(keys: { krx: string; dart: string; ecos: string; fred: string; fsc?: string }, o: BuildOptions) {
   const t0 = Date.now();
   resetDartCalls();
   finSkipped = 0;
+  // The server stops a tool run at about 230 s; stop asking DART at 165 s so what was fetched can be stored.
+  setDartStop(t0 + (o.dartStopMs ?? 165000));
   const src: PriceSource = o.priceSource ?? "auto";
   srcCount.fsc = srcCount.marcap = srcCount.krx = srcCount.holiday = 0;
   const timings: Record<string, number> = {};

@@ -81,6 +81,12 @@ export function registerBacktestTools(server: McpServer) {
         const keys = { krx: resolveKrxKey(), dart: resolveDartKey(), ecos: resolveEcosKey(), fred: resolveFredKey(), fsc: optionalFscKey() };
         const { input, report } = await buildInput(keys, { start, end, universeDates: universe_dates, kospiN: kospi_n, kosdaqN: kosdaq_n, krxParallel: krx_parallel, eventBudgetMs: event_budget_sec * 1000, priceSource: price_source, prelim: prelim_test, krics: sector_scheme === "krics" || krics_test || combo_test, themes: theme_test, themeBudgetMs: 40000, themePatch: theme_patch ? JSON.parse(theme_patch) : undefined });
         const t = Date.now();
+        if ((report.eventStats.holderSkipped ?? 0) > 0) {
+          await storeFlush(25000).catch(() => undefined);
+          throw new Error(
+            `5% 대량보유 보고를 아직 다 읽지 못했습니다: ${report.eventStats.holderSkipped}개 회사 남음. 읽은 것은 저장했으니 같은 설정으로 다시 실행하면 이어서 읽습니다.`
+          );
+        }
         if (report.eventStats.contractSkipped > 0) {
           // Unread supply contracts change the scores (a first long run spends its time on filing lists).
           // Their texts are stored as they are read, so another run with the same settings continues.
