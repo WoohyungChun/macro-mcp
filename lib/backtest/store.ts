@@ -13,17 +13,38 @@ const PREFIX = "macro-mcp/v1/";
 const token = () => process.env.BLOB_READ_WRITE_TOKEN;
 export const storeEnabled = () => !!token();
 
-type Bucket = { data: Record<string, unknown>; dirty: boolean; added: number };
+type Bucket = { data: Record<string, unknown>; dirty: boolean; added: number; readFailed?: boolean };
 const buckets = new Map<string, Promise<Bucket>>();
-let urls: Promise<Map<string, string>> | null = null;
-let urlsAt = 0;
 export const storeStats = { bucketsRead: 0, hits: 0, misses: 0, written: 0, writeErrors: 0, lastError: "" };
 export function resetStoreStats() {
   Object.assign(storeStats, { bucketsRead: 0, hits: 0, misses: 0, written: 0, writeErrors: 0, lastError: "" });
 }
 
-// pathname -> URL of every blob under PREFIX (one or a few list calls per server instance, refreshed every 10 minutes)
-function blobUrls(): Promise<Map<string, string>> {
+// Where a blob can be read. Listing the store is an "advanced" Blob operation (the Hobby plan allows 2,000 a month,
+// counted over the last 30 days), so blobs are read straight from their public URL, which follows a fixed pattern:
+// https://<store id>.public.blob.vercel-storage.com/<pathname>, the store id being part of the read-write token.
+// The pattern is checked once per server instance on a blob that always exists; if it does not match, the store
+// is listed as before (one or a few list calls per instance, refreshed every 10 minutes).
+let base: Promise<string | null> | null = null;
+function directBase(): Promise<string | null> {
+  if (base) return base;
+  base = (async () => {
+    const id = /^vercel_blob_rw_([A-Za-z0-9]+)_/.exec(token() ?? "")?.[1];
+    const b = process.env.BLOB_BASE_URL?.replace(/\/$/, "") || (id ? `https://${id.toLowerCase()}.public.blob.vercel-storage.com` : "");
+    if (!b) return null;
+    try {
+      const res = await fetch(`${b}/${PREFIX}dart/company.json.gz`, { method: "HEAD", cache: "no-store", signal: AbortSignal.timeout(10000) });
+      return res.ok ? b : null;
+    } catch {
+      return null;
+    }
+  })();
+  return base;
+}
+
+let urls: Promise<Map<string, string>> | null = null;
+let urlsAt = 0;
+function listedUrls(): Promise<Map<string, string>> {
   if (urls && Date.now() - urlsAt < 600e3) return urls;
   urlsAt = Date.now();
   urls = (async () => {
@@ -44,22 +65,32 @@ function blobUrls(): Promise<Map<string, string>> {
   return urls;
 }
 
+// URL of a blob, or undefined when it does not exist yet. `fresh` skips the 10-minute list cache (list mode only).
+async function blobUrl(path: string, fresh = false): Promise<string | undefined> {
+  const b = await directBase();
+  if (b) return `${b}/${path}`;
+  if (fresh) urls = null;
+  return (await listedUrls()).get(path);
+}
+
 function bucket(name: string): Promise<Bucket> {
   let b = buckets.get(name);
   if (b) return b;
   b = (async () => {
     const path = `${PREFIX}${name}.json.gz`;
-    const url = (await blobUrls()).get(path);
+    const url = await blobUrl(path);
     if (!url) return { data: {}, dirty: false, added: 0 };
     try {
       const res = await fetch(`${url}?v=${Date.now()}`, { cache: "no-store", signal: AbortSignal.timeout(30000) });
-      if (!res.ok) return { data: {}, dirty: false, added: 0 };
+      if (res.status === 404) return { data: {}, dirty: false, added: 0 }; // not stored yet
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const buf = new Uint8Array(await res.arrayBuffer());
       storeStats.bucketsRead++;
       return { data: JSON.parse(strFromU8(gunzipSync(buf))) as Record<string, unknown>, dirty: false, added: 0 };
     } catch (e) {
       storeStats.lastError = `읽기 실패 ${name}: ${e instanceof Error ? e.message : String(e)}`;
-      return { data: {}, dirty: false, added: 0 };
+      // never write this bucket back in this run: it would replace the stored copy with only this run's entries
+      return { data: {}, dirty: false, added: 0, readFailed: true };
     }
   })();
   buckets.set(name, b);
@@ -90,11 +121,7 @@ export async function storeSetMerged(name: string, key: string, value: unknown, 
 
 async function readFresh(name: string): Promise<Record<string, unknown> | undefined> {
   const path = `${PREFIX}${name}.json.gz`;
-  let url = (await blobUrls()).get(path);
-  if (!url) {
-    urls = null; // the blob may have been created after the list was taken
-    url = (await blobUrls()).get(path);
-  }
+  const url = await blobUrl(path, true); // the blob may have been created after the list was taken
   if (!url) return undefined;
   const res = await fetch(`${url}?v=${Date.now()}`, { cache: "no-store", signal: AbortSignal.timeout(20000) });
   if (!res.ok) return undefined;
@@ -117,7 +144,7 @@ export async function storeFlush(maxMs = 30000): Promise<void> {
     jobs.push(
       (async () => {
         const b = await p;
-        if (!b.dirty) return;
+        if (!b.dirty || b.readFailed) return;
         try {
           const m = mergers.get(name);
           if (m) {
@@ -149,7 +176,7 @@ export async function storeFlush(maxMs = 30000): Promise<void> {
     );
   }
   await Promise.race([Promise.allSettled(jobs), new Promise((r) => setTimeout(r, maxMs))]);
-  urls = null; // new blobs: list again next time
+  if (!(await directBase())) urls = null; // list mode: new blobs appear only in a new list
 }
 
 // Buckets stay in memory for the life of the server instance; drop them so a later run sees other instances' writes.
