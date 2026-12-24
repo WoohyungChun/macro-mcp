@@ -7,7 +7,7 @@ import { buildInput, macroCoverageNote, sectorLabel } from "@/lib/backtest/data"
 import { kricsLabel } from "@/lib/backtest/krics";
 import { scorecard, SCORE_ROWS } from "@/lib/backtest/metrics";
 import { runTrading } from "@/lib/backtest/trading";
-import { resetStoreStats, storeEnabled, storeFlush, storeForget, storeStats } from "@/lib/backtest/store";
+import { resetStoreStats, storeBackend, storeEnabled, storeFlush, storeForget, storeStats } from "@/lib/backtest/store";
 import { macroStoreNote, resetMacroStoreStats } from "@/lib/backtest/macrostore";
 
 const ymd = z.string().regex(/^\d{8}$/);
@@ -523,7 +523,7 @@ export function registerBacktestTools(server: McpServer) {
         const tf = Date.now();
         await storeFlush(25000);
         const storeLine = storeEnabled()
-          ? `저장소(Vercel Blob): 묶음 ${storeStats.bucketsRead}개 읽음 · 저장된 데이터 사용 ${storeStats.hits}건 · 새로 받음 ${storeStats.misses}건 · 묶음 ${storeStats.written}개 저장 (${Math.round((Date.now() - tf) / 100) / 10}초)${storeStats.writeErrors ? ` · 저장 실패 ${storeStats.writeErrors}건` : ""}${storeStats.lastError ? ` · ${storeStats.lastError}` : ""}`
+          ? `저장소(${storeBackend()}): 묶음 ${storeStats.bucketsRead}개 읽음${storeStats.migrated ? `(Blob에서 옮김 ${storeStats.migrated})` : ""} · 저장된 데이터 사용 ${storeStats.hits}건 · 새로 받음 ${storeStats.misses}건 · 묶음 ${storeStats.written}개 저장 (${Math.round((Date.now() - tf) / 100) / 10}초)${storeStats.writeErrors ? ` · 저장 실패 ${storeStats.writeErrors}건` : ""}${storeStats.lastError ? ` · ${storeStats.lastError}` : ""}`
           : "저장소 미연결: 데이터를 매번 원본에서 받습니다 (BLOB_READ_WRITE_TOKEN 없음).";
 
         const nav = base.nav;
