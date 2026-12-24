@@ -10,6 +10,7 @@ import { macroEcosDaily, macroFredWeekly } from "./macrostore";
 import { mapLimit } from "@/lib/krx";
 import type { EngineInput, Financials, MacroWeek, PrelimInput, StockInfo } from "./engine";
 import { corpCodes, dartCalls, dartJson, resetDartCalls } from "./dart";
+import { storeFlush, storeGet, storeSet } from "./store";
 import { corpEvents, type EventStats } from "./events";
 
 import { marcapDay, marcapLastError, type DaySnap, type Market } from "./marcap";
@@ -167,15 +168,29 @@ async function periodicReport(
   reprt: "11011" | "11012" | "11013" | "11014"
 ): Promise<Record<string, RawReport>> {
   const out: Record<string, RawReport> = {};
-  const todo = corps.filter((c) => {
+  // Per-company store, so a run whose universe differs from an earlier run's (other dates, a multi-year window)
+  // still reuses every company already read. Kept only once the report is long past its filing deadline.
+  const deadline = { "11013": `${year}0515`, "11012": `${year}0814`, "11014": `${year}1114`, "11011": `${year + 1}0331` }[reprt];
+  const final = daysAgo(deadline) > 90;
+  const bucketName = `dart/fincorp/${year}_${reprt}`;
+  const todo: { code: string; corp: string }[] = [];
+  for (const c of corps) {
     const ck = `${year}:${reprt}:${c.corp}`;
     if (repCache.has(ck)) {
       const hit = repCache.get(ck);
       if (hit) out[c.code] = hit;
-      return false;
+      continue;
     }
-    return true;
-  });
+    if (final) {
+      const stored = await storeGet<RawReport>(bucketName, c.corp);
+      if (stored) {
+        repCache.set(ck, stored);
+        out[c.code] = stored;
+        continue;
+      }
+    }
+    todo.push(c);
+  }
   const batches: { code: string; corp: string }[][] = [];
   for (let i = 0; i < todo.length; i += 100) batches.push(todo.slice(i, i + 100));
   await mapLimit(batches, 3, async (batch) => {
@@ -219,6 +234,7 @@ async function periodicReport(
       const ok = Number.isFinite(rec.rev) && Number.isFinite(rec.op) && Number.isFinite(rec.ni) && Number.isFinite(rec.equity);
       repCache.set(`${year}:${reprt}:${b.corp}`, ok ? rec : null);
       if (ok) out[b.code] = rec;
+      if (ok && final) void storeSet(bucketName, b.corp, rec);
     }
   });
   return out;
@@ -597,6 +613,13 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
       corpEvents(keys.dart, corps, shiftDays(o.start, -200), o.end, o.eventBudgetMs ?? 100000, !!o.prelim),
     ]);
     lap("dart", t2);
+    if ((ev.stats.listSkipped ?? 0) > 0) {
+      // Never score with filings missing: keep what was fetched and ask for another run.
+      await storeFlush(25000).catch(() => undefined);
+      throw new Error(
+        `공시 목록을 아직 다 받지 못했습니다: 회사·연도 ${ev.stats.listJobs ?? 0}건 중 ${ev.stats.listSkipped}건 남음(시간 제한 또는 DART 오류). 받은 만큼은 저장소에 저장했으니 같은 설정으로 다시 실행하면 남은 것만 이어서 받습니다. 공시가 빠진 결과를 내지 않으려고 이번 계산은 멈췄습니다.`
+      );
+    }
     return { fin, sec, events: ev.events, eventStats: ev.stats, prelims: ev.prelims };
 
 };

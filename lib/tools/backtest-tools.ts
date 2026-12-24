@@ -37,12 +37,12 @@ export function registerBacktestTools(server: McpServer) {
         "inverse 20-day volatility weights, 20% name cap, 30% sector cap (KSIC 3-digit from DART; sector_scheme=krics uses KRX industry groups instead, krics_test compares the two);",
         "macro signals set equity exposure 90/75/55%; -15% stop, NAV -10% halves every holding (stops, disclosure exits and the NAV rule are decided at a close and sold at the next day's open);",
         "rebalance on the first trading day of each month by default (week or quarter selectable) decided on the prior close and traded at the rebalance day's opening price, 2%p band; macro weekly data used only from Tuesday after the week ends (publication lag); costs 0.1%/0.2%.",
-        "Needs krx_key, dart_key, ecos_key and fred_key in the connector URL. Takes 1–4 minutes. Paper trading only.",
+        "Needs krx_key, dart_key, ecos_key and fred_key in the connector URL. Takes 1–4 minutes. A multi-year window (e.g. 2020-04-02 to 2024-12-30 with universe dates every January and July) runs as one continuous fund and adds a year-by-year table; filing lists are stored per company and calendar year, so the first long run may stop early and ask to be run again with the same settings until everything is stored. Paper trading only.",
       ].join(" "),
       inputSchema: {
         start: ymd.default("20260102").describe("Base date (trading day): NAV is 1억 at this close"),
         end: ymd.default("20261130").describe("Last date"),
-        universe_dates: z.array(ymd).min(1).max(6).default(["20260102", "20260630"]).describe("Trading days on which the universe is re-ranked by market cap; each applies from the next day"),
+        universe_dates: z.array(ymd).min(1).max(12).default(["20260102", "20260630"]).describe("Trading days on which the universe is re-ranked by market cap; each applies from the next day. Up to 12, so a multi-year run can re-rank every January and July (e.g. 2020-04-02 to 2024-12-30: 10 dates)"),
         kospi_n: z.number().int().min(10).max(400).default(200),
         kosdaq_n: z.number().int().min(0).max(300).default(150),
         variants: z.boolean().default(true).describe("Also rerun without stop rules / without the correlation filter"),
@@ -600,6 +600,31 @@ export function registerBacktestTools(server: McpServer) {
           `평균 투자비중 ${((inv.reduce((a, b) => a + b, 0) / inv.length) * 100).toFixed(1)}% · 손절 ${base.trades.filter((x) => x.reason.startsWith("손절")).length}건 · 상장폐지 정리 ${base.trades.filter((x) => x.reason.startsWith("상장폐지")).length}건 · 공시 제외 매도 ${base.trades.filter((x) => x.reason.startsWith("공시 제외")).length}건 · NAV 규칙 ${new Set(base.trades.filter((x) => x.reason.startsWith("NAV")).map((x) => x.date)).size}회 · 회전율 ${(sells / avgNav).toFixed(1)}배 · 비용 ${won(buys * 0.001 + sells * 0.002)}원`
         );
 
+        {
+          // Year-by-year view of one continuous run (holdings, stops and the NAV rule carry over between years).
+          const yearEnd = new Map<string, (typeof nav)[number]>();
+          for (const x of nav) yearEnd.set(x.date.slice(0, 4), x);
+          if (yearEnd.size > 1) {
+            const yrows: (string | number)[][] = [];
+            let p0 = nav[0];
+            for (const [y, x] of yearEnd) {
+              const inYear = nav.filter((r) => r.date.slice(0, 4) === y);
+              let peak = p0.nav;
+              let mdd = 0;
+              for (const r of inYear) {
+                peak = Math.max(peak, r.nav);
+                mdd = Math.min(mdd, r.nav / peak - 1);
+              }
+              const f = (x.nav / p0.nav - 1) * 100;
+              const k = (x.kospi / p0.kospi - 1) * 100;
+              yrows.push([`${y}${p0.date.slice(0, 4) === y && p0 === nav[0] ? ` (${p0.date.slice(4, 6)}/${p0.date.slice(6, 8)}~)` : ""}`, f.toFixed(1), k.toFixed(1), (f - k).toFixed(1), (mdd * 100).toFixed(1), inYear.length]);
+              p0 = x;
+            }
+            out.push(`\n### 연도별 성과 (한 번의 연속 계산을 해마다 나눔, %)`);
+            out.push(mdTable(["연도", "펀드", "KOSPI", "초과", "연중 MDD", "거래일"], yrows));
+            out.push(`각 해의 수익률은 전년 마지막 거래일(첫 해는 시작일) 대비입니다. 보유 종목·손절·NAV 규칙이 해를 넘어 이어지므로, 해마다 1억으로 새로 시작한 연도별 계산과는 숫자가 다를 수 있습니다.`);
+          }
+        }
         out.push(`\n### 월별 수익률 (%)`);
         const monthEnd = new Map<string, (typeof nav)[number]>();
         for (const x of nav) monthEnd.set(x.date.slice(0, 6), x);
@@ -676,6 +701,8 @@ export function registerBacktestTools(server: McpServer) {
       } catch (e) {
         // keep what was fetched before the failure
         await storeFlush(15000).catch(() => undefined);
+        if (e instanceof Error && e.message.startsWith("DART 네트워크") && storeEnabled())
+          return errorResult(new Error(`${e.message}. 그때까지 받은 자료는 저장소에 저장했으니, 잠시 뒤 같은 설정으로 다시 실행하면 이어서 받습니다(긴 기간은 처음 몇 번 이렇게 나눠 받아야 할 수 있습니다).`));
         return errorResult(e);
       }
     }
