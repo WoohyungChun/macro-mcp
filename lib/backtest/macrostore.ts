@@ -131,7 +131,7 @@ export function macroStoreNote(): string | null {
   if (!macroStoreStats.series.size) return null;
   if (!storeEnabled()) return "매크로 자료: 저장소 없이 원천(FRED·ECOS)에서 받음";
   const parts = [...macroStoreStats.series.values()].map((x) => `${x.label} 저장분 ${x.fromStore}·새로 ${x.fetched}${x.error ? "(원천 오류, 저장분 사용)" : ""}`);
-  return `매크로 자료(저장소): ${parts.join(" · ")}${macroStoreStats.vintages ? ` · 경기선행지수 시점별 사본 ${macroStoreStats.vintages}건 추가` : ""}`;
+  return `매크로 자료(저장소): ${parts.join(" · ")}${macroStoreStats.vintages ? ` · 월별 지표 시점별 사본 ${macroStoreStats.vintages}건 추가` : ""}`;
 }
 
 // Syncs of one series run one after another within an instance, so parallel callers never overwrite each other's rows.

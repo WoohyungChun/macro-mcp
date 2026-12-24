@@ -21,7 +21,7 @@ import { resetStoreStats, storeFlush, storeForget } from "@/lib/backtest/store";
 
 const ymd = z.string().regex(/^\d{8}$/);
 const signalArg = z.object({
-  name: z.enum(["us10y_jump", "credit_spread", "curve_inversion", "bok_hike", "kospi_drawdown", "fx_jump", "cli_down"]),
+  name: z.enum(["us10y_jump", "credit_spread", "curve_inversion", "bok_hike", "kospi_drawdown", "fx_jump", "cli_down", "export_yoy_down"]),
   source: z.enum(["hy", "baa10y"]).optional(),
   weeks: z.number().int().min(1).max(26).optional(),
   jump: z.number().min(0).max(5).optional(),
@@ -46,8 +46,10 @@ export function registerMacroIndexTools(server: McpServer) {
 Default signals and shares are the live fund's rule (US 10Y +0.2%p in 4 weeks, HY spread ≥4.0% or +0.3%p in 4 weeks,
 10Y-2Y < 0, BOK base-rate hike within 92 days, KOSPI -20% from its 60-day high; 0-1 on → 90%, 2 → 75%, 3+ → 55%).
 Extra signals: fx_jump (USD/KRW, days + pct required), cli_down (Korea leading index cycle, months required, used
-lag_months after the month), credit_spread with source baa10y (Moody's BAA-10Y, from 1986; level + jump required).
+lag_months after the month), export_yoy_down (Korea export value, last 3 months summed below the same months a year
+earlier; lag_months after the month, default 2), credit_spread with source baa10y (Moody's BAA-10Y, from 1986; level + jump required).
 Data: KOSPI daily from 1995-01-03, base rate from 1999-05-06, USD/KRW from 1967, leading index from 1970,
+exports from 2000-01 (first judged in 2001),
 DGS10 from 1962, T10Y2Y from 1976, BAA10Y from 1986, ICE BofA HY spread only about the last 3 years on FRED.
 A signal whose data is missing that day is not judged (counted as off) and is reported per signal.
 Simplifications: price index without dividends, cash 0%, cost on each change of the equity share.
@@ -128,6 +130,7 @@ compare_drop_one reruns the rule without each signal in turn. The fund's own bac
           D.rate.length ? `기준금리 ${firstOf(D.rate)}~` : "",
           D.fx.length ? `원/달러 ${firstOf(D.fx)}~` : "",
           D.cli.length ? `경기선행지수 ${D.cli[0].m}~${D.cli[D.cli.length - 1].m}` : "",
+          D.exports.length ? `수출금액 ${D.exports[0].m}~${D.exports[D.exports.length - 1].m}` : "",
           ...Object.entries(D.fred).map(([k, v]) => `${k} ${firstOf(v)}~`),
         ].filter(Boolean).join(" · ");
 
