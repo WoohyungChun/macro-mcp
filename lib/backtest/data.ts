@@ -161,6 +161,7 @@ interface RawReport {
   liab: number;
 }
 const repCache = new Map<string, RawReport | null>();
+let finSkipped = 0; // companies whose report could not be fetched in this run (DART error)
 async function periodicReport(
   key: string,
   corps: { code: string; corp: string }[],
@@ -192,9 +193,16 @@ async function periodicReport(
     todo.push(c);
   }
   const batches: { code: string; corp: string }[][] = [];
-  for (let i = 0; i < todo.length; i += 100) batches.push(todo.slice(i, i + 100));
+  for (let i = 0; i < todo.length; i += 50) batches.push(todo.slice(i, i + 50));
   await mapLimit(batches, 3, async (batch) => {
-    const obj = await dartJson("fnlttMultiAcnt.json", { corp_code: batch.map((b) => b.corp).join(","), bsns_year: String(year), reprt_code: reprt }, key);
+    let obj: Record<string, unknown>;
+    try {
+      obj = await dartJson("fnlttMultiAcnt.json", { corp_code: batch.map((b) => b.corp).join(","), bsns_year: String(year), reprt_code: reprt }, key);
+    } catch (e) {
+      if (e instanceof Error && e.message.startsWith("DART 인증")) throw e;
+      finSkipped += batch.length; // not marked as missing: the run stops and a rerun asks again
+      return;
+    }
     const list = (obj.list ?? []) as Record<string, string>[];
     const byCorp = new Map<string, Record<string, string>[]>();
     for (const r of list) {
@@ -468,6 +476,7 @@ export interface BuildReport {
 export async function buildInput(keys: { krx: string; dart: string; ecos: string; fred: string; fsc?: string }, o: BuildOptions) {
   const t0 = Date.now();
   resetDartCalls();
+  finSkipped = 0;
   const src: PriceSource = o.priceSource ?? "auto";
   srcCount.fsc = srcCount.marcap = srcCount.krx = srcCount.holiday = 0;
   const timings: Record<string, number> = {};
@@ -613,6 +622,14 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
       corpEvents(keys.dart, corps, shiftDays(o.start, -200), o.end, o.eventBudgetMs ?? 100000, !!o.prelim),
     ]);
     lap("dart", t2);
+    if (finSkipped > 0) {
+      const n = finSkipped;
+      finSkipped = 0;
+      await storeFlush(25000).catch(() => undefined);
+      throw new Error(
+        `재무제표를 아직 다 받지 못했습니다: 회사·보고서 ${n}건 남음(DART 응답 지연). 받은 만큼은 저장소에 저장했으니 같은 설정으로 다시 실행하면 남은 것만 이어서 받습니다. 재무가 빠진 결과를 내지 않으려고 이번 계산은 멈췄습니다.`
+      );
+    }
     if ((ev.stats.listSkipped ?? 0) > 0) {
       // Never score with filings missing: keep what was fetched and ask for another run.
       await storeFlush(25000).catch(() => undefined);
