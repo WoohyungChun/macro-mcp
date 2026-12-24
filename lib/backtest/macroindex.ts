@@ -6,12 +6,13 @@
 import { macroEcosDaily, macroEcosMonthly, macroFredWeekly } from "./macrostore";
 import { stats } from "./engine";
 
-export type MacroSignalName = "us10y_jump" | "credit_spread" | "curve_inversion" | "bok_hike" | "kospi_drawdown" | "fx_jump" | "cli_down";
+export type MacroSignalName = "us10y_jump" | "credit_spread" | "curve_inversion" | "bok_hike" | "kospi_drawdown" | "fx_jump" | "cli_down" | "export_yoy_down";
 export interface MacroSignal {
   name: MacroSignalName;
   // us10y_jump: weeks (4), jump (0.2 %p) · credit_spread: source hy|baa10y, level (hy 4.0), weeks (4), jump (hy 0.3)
   // curve_inversion: below (0) · bok_hike: days (92) · kospi_drawdown: days (60), drop (0.2)
   // fx_jump: days, pct (both required) · cli_down: months (required), lag_months (2: month M usable from M+2)
+  // export_yoy_down: lag_months (2). Fixed rule: exports of the last 3 usable months < the same months a year earlier
   source?: "hy" | "baa10y";
   weeks?: number;
   jump?: number;
@@ -51,6 +52,7 @@ export interface MacroData {
   fx: { d: string; v: number }[];
   rate: { d: string; v: number }[];
   cli: { m: string; v: number }[]; // YYYYMM
+  exports: { m: string; v: number }[]; // YYYYMM, export value (USD thousands)
   fred: Record<string, { d: string; v: number }[]>; // weekly, d = YYYYMMDD (week label as FRED gives it)
 }
 
@@ -59,18 +61,22 @@ const daily = (rows: { TIME: string; DATA_VALUE: string }[]) =>
 
 export async function loadMacroData(keys: { ecos: string; fred: string }, start: string, end: string, need: Set<string>): Promise<MacroData> {
   const look = addDays(start, -420);
+  // export_yoy_down needs 14 months before the last usable month, and lag_months can be up to 4
+  const exportLook = addDays(start, -600);
   const fredIds = [...need].filter((x) => x.startsWith("FRED:")).map((x) => x.slice(5));
-  const [kospi, fx, rate, cliRows, ...fredRows] = await Promise.all([
+  const [kospi, fx, rate, cliRows, exportRows, ...fredRows] = await Promise.all([
     macroEcosDaily(keys.ecos, "802Y001", "0001000", "KOSPI", look < "19950103" ? "19950103" : look, end).then(daily),
     need.has("fx") ? macroEcosDaily(keys.ecos, "731Y001", "0000001", "원/달러", look, end).then(daily) : Promise.resolve([]),
     need.has("rate") ? macroEcosDaily(keys.ecos, "722Y001", "0101000", "기준금리", look < "19990506" ? "19990506" : look, end).then(daily) : Promise.resolve([]),
     need.has("cli") ? macroEcosMonthly(keys.ecos, "901Y067", "I16E", "경기선행지수", look, end) : Promise.resolve([]),
+    need.has("exports") ? macroEcosMonthly(keys.ecos, "901Y118", "T002", "수출금액", exportLook, end) : Promise.resolve([]),
     ...fredIds.map((id) => macroFredWeekly(keys.fred, id, look, end)),
   ]);
   const fred: MacroData["fred"] = {};
   fredIds.forEach((id, i) => (fred[id] = (fredRows[i] as { date: string; value: string }[]).map((o) => ({ d: o.date.replace(/-/g, ""), v: Number(o.value) })).filter((o) => Number.isFinite(o.v))));
-  const cli = (cliRows as { TIME?: string; DATA_VALUE?: string }[]).filter((r) => r.TIME && r.DATA_VALUE).map((r) => ({ m: String(r.TIME), v: Number(r.DATA_VALUE) }));
-  return { kospi, fx, rate, cli, fred };
+  const monthly = (rows: unknown) =>
+    (rows as { TIME?: string; DATA_VALUE?: string }[]).filter((r) => r.TIME && r.DATA_VALUE).map((r) => ({ m: String(r.TIME), v: Number(r.DATA_VALUE) }));
+  return { kospi, fx, rate, cli: monthly(cliRows), exports: monthly(exportRows), fred };
 }
 
 export function dataNeeds(signals: MacroSignal[]): Set<string> {
@@ -82,6 +88,7 @@ export function dataNeeds(signals: MacroSignal[]): Set<string> {
     if (g.name === "bok_hike") s.add("rate");
     if (g.name === "fx_jump") s.add("fx");
     if (g.name === "cli_down") s.add("cli");
+    if (g.name === "export_yoy_down") s.add("exports");
   }
   return s;
 }
@@ -107,6 +114,7 @@ export const signalLabel = (g: MacroSignal): string => {
     case "kospi_drawdown": return `KOSPI ${g.days ?? 60}일 고점 대비 -${Math.round((g.drop ?? 0.2) * 100)}%`;
     case "fx_jump": return `원/달러 ${g.days}거래일 +${Math.round((g.pct ?? 0) * 1000) / 10}% 이상`;
     case "cli_down": return `경기선행지수 순환변동치 ${g.months}개월 연속 하락 (발표 ${g.lag_months ?? 2}개월 뒤 사용)`;
+    case "export_yoy_down": return `한국 수출금액 3개월 합계 전년 대비 감소 (발표 ${g.lag_months ?? 2}개월 뒤 사용)`;
   }
 };
 
@@ -178,6 +186,23 @@ function evalSignal(g: MacroSignal, D: MacroData, dec: string): boolean | null {
       const t = s.slice(-(n + 1));
       for (let i = 1; i < t.length; i++) if (!(t[i].v < t[i - 1].v)) return false;
       return true;
+    }
+    case "export_yoy_down": {
+      const lag = g.lag_months ?? 2;
+      const byMonth = new Map(D.exports.map((x) => [x.m, x.v]));
+      // sum of the 3 months ending `back` months before the decision month; null if any of them is missing
+      const sum3 = (back: number) => {
+        let total = 0;
+        for (let i = 0; i < 3; i++) {
+          const t = new Date(Date.UTC(+dec.slice(0, 4), +dec.slice(4, 6) - 1 - back - i, 1));
+          const v = byMonth.get(`${t.getUTCFullYear()}${String(t.getUTCMonth() + 1).padStart(2, "0")}`);
+          if (v === undefined || !Number.isFinite(v)) return null;
+          total += v;
+        }
+        return total;
+      };
+      const cur = sum3(lag), prev = sum3(lag + 12);
+      return cur === null || prev === null ? null : cur < prev;
     }
   }
 }
