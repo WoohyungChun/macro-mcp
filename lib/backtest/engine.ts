@@ -98,6 +98,7 @@ export interface EngineOptions {
   decideAt?: string; // live mode: score and pick on the last trading day for a decision dated decideAt (no simulation)
   skip?: string[]; // live mode: codes left out (cooldown)
   halfExposure?: boolean; // live mode: NAV rule fired since the last rebalance
+  trendFlat?: number; // test only: every name gets this trend score, so the 60-day drawdown no longer affects ranking or the 45-point cut
   earnQ?: { concShare?: number; concPts?: number; decelPts?: number; medGrowth?: boolean }; // earnings quality: one quarter over concShare of the last 4 quarters' operating profit → -concPts; latest quarter below both the previous quarter and the same quarter a year earlier → -decelPts; growth = median of the last 4 quarters' year-on-year growth
 }
 
@@ -610,7 +611,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
         }
       }
       const dd = p[p.length - 1] / Math.max(...p) - 1;
-      const tr = dd > -0.15 ? 20 : dd > -0.3 ? 10 : 0;
+      const tr = opts.trendFlat ?? (dd > -0.15 ? 20 : dd > -0.3 ? 10 : 0);
       const ev = eventScore(c, dec).score;
       const sc = opts.sector?.mom || opts.sector?.trend ? sectorInfo(j, dec).score[secOf(c, j, dec)] ?? 0 : 0;
       const vv = vs[c] ?? 0;
