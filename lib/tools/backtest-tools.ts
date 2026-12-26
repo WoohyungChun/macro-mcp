@@ -55,6 +55,7 @@ export function registerBacktestTools(server: McpServer) {
         exec_test: z.boolean().default(false).describe("Also compare execution prices: everything at the prior close (old, not tradable), rebalance at the open but stops at the same close, everything at the open (current default), rebalance sells at the prior close and buys at the open"),
         scorecard: z.boolean().default(true).describe("Fund scorecard: return, volatility, Sharpe, Sortino, MDD, Calmar, longest underwater stretch, CVaR 5%, worst day/month, beta, Jensen alpha, tracking error, information ratio, monthly win rate, up/down capture, plus portfolio structure — for the fund, the earlier rules without the sector score, and KOSPI"),
         daily_csv: z.boolean().default(false).describe("Also output daily values (fund, earlier rules, KOSPI) as CSV, for joining several runs"),
+        trend_test: z.boolean().default(false).describe("Also compare the 60-day trend score on (current rule) vs off (every name gets the same 20 points, so only ranking and selection change), with how often the two runs pick different names"),
         earn_test: z.boolean().default(false).describe("Also compare earnings-quality rules: one quarter over 50/60% of the last 4 quarters' operating profit -5/-10, latest quarter's operating profit below both the previous quarter and the same quarter a year earlier -5/-10, growth = median of the last 4 quarters' year-on-year growth, and combinations"),
         fix_test: z.boolean().default(false).describe("Also compare: no re-entry for one rebalance after a stop or disclosure sale, the NAV -10% rule also halving the next rebalance's equity target, and both"),
         sector_scheme: z.enum(["ksic", "krics"]).default("ksic").describe("Sector definition of the base run and its variants (sector score and 30% cap): ksic = DART industry code, 3 digits (the live fund's rule); krics = KRX industry group (KRICS level 2, from the KRX index site; membership on the end date and each universe date, dates before 2025-01-02 use 2025-01-02, stocks missing from the lists get the KRICS group most of their KSIC code belongs to)"),
@@ -73,7 +74,7 @@ export function registerBacktestTools(server: McpServer) {
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test, core_test, sector_test, sector_mom_test, sector_score, sector_scheme, krics_test, combo_test, theme_test, theme_patch, valuation_test, exec_test, fix_test, earn_test, scorecard: wantScore, daily_csv }) => {
+    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test, core_test, sector_test, sector_mom_test, sector_score, sector_scheme, krics_test, combo_test, theme_test, theme_patch, valuation_test, exec_test, fix_test, trend_test, earn_test, scorecard: wantScore, daily_csv }) => {
       try {
         resetStoreStats();
         storeForget();
@@ -204,6 +205,29 @@ export function registerBacktestTools(server: McpServer) {
           ftest = [
             `\n### 규칙 보완 비교 (리밸런싱 ${rebalance}, 모두 시가 체결${SEC ? ", 섹터 모멘텀 포함" : ""})`,
             mdTable(["설정", "수익률 %", "MDD %", "변동성 %", "샤프", "거래", "매수"], rows),
+          ];
+        }
+        let dtest: string[] = [];
+        if (trend_test) {
+          const off = runBacktest(input, { rebalance, sector: SEC, trendFlat: 20 });
+          const rows = ([["추세 점수 있음 (현재 규칙)", base], ["추세 점수 없음 (모두 20점)", off]] as [string, EngineResult][]).map(([label, r]) => {
+            const st = stats(r.nav.map((x) => x.nav));
+            const picks = r.decisions.flatMap((d) => d.picks);
+            return [label, st.ret, st.mdd, st.vol, st.sharpe, r.trades.length, r.trades.filter((x) => x.reason.startsWith("손절")).length, picks.length, picks.filter((x) => x.dd <= -15).length];
+          });
+          // Compare the names of each decision date; both runs decide on the same dates.
+          const offBy = new Map(off.decisions.map((d) => [d.date, new Set(d.picks.map((x) => x.code))]));
+          let onlyOn = 0, dates = 0;
+          for (const d of base.decisions) {
+            const o = offBy.get(d.date);
+            if (!o) continue;
+            dates++;
+            onlyOn += d.picks.filter((x) => !o.has(x.code)).length;
+          }
+          dtest = [
+            `\n### 추세 점수 유무 비교 (리밸런싱 ${rebalance}, 모두 시가 체결${SEC ? ", 섹터 모멘텀 포함" : ""})`,
+            mdTable(["설정", "수익률 %", "MDD %", "변동성 %", "샤프", "거래", "손절", "편입(누적)", "그중 60일 고점 대비 -15% 이하"], rows),
+            `'없음'은 60일 고점 대비 낙폭과 상관없이 모든 종목에 20점을 줘서 순위와 45점 기준에 추세가 영향을 주지 않게 한 것. 나머지 규칙은 같음. 결정일 ${dates}번에서 추세 점수가 있을 때만 뽑힌 종목은 모두 ${onlyOn}개(누적).`,
           ];
         }
         let etest: string[] = [];
@@ -598,6 +622,7 @@ export function registerBacktestTools(server: McpServer) {
         }
         out.push(...xtest);
         out.push(...ftest);
+        out.push(...dtest);
         out.push(...etest);
         out.push(...vtest);
         out.push(...mtest);
