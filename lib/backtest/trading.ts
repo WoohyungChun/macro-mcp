@@ -12,6 +12,7 @@ import {
   dayDiff,
   scoreQuality,
   stdev,
+  usSignals,
   type EngineInput,
   type FilingEvent,
   type NavPoint,
@@ -86,14 +87,7 @@ export function runTrading(input: EngineInput, o: TradingOptions = {}): TradingR
   const macroExp = (dec: string, j: number) => {
     const iso = `${dec.slice(0, 4)}-${dec.slice(4, 6)}-${dec.slice(6, 8)}`;
     const past = input.macro.filter((m) => m.weekEnd < iso);
-    let n = 0;
-    if (past.length >= 5) {
-      const cur = past[past.length - 1];
-      const prev = past[past.length - 5];
-      if (cur.dgs10 - prev.dgs10 >= 0.2) n++;
-      if (cur.hy >= 4.0 || cur.hy - prev.hy >= 0.3) n++;
-      if (cur.t10y2y < 0) n++;
-    }
+    let n = usSignals(past).length;
     if (input.hikes.some((h) => h < dec && dayDiff(dec, h) <= 92)) n++;
     const kk = kd.filter((d) => d <= dates[j]).slice(-60);
     if (kk.length) {
