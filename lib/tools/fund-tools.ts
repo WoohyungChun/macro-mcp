@@ -4,6 +4,7 @@ import { optionalFscKey, resolveDartKey, resolveEcosKey, resolveFredKey, resolve
 import { errorResult, mdTable, textResult } from "@/lib/http";
 import { mapLimit } from "@/lib/krx";
 import { runBacktest } from "@/lib/backtest/engine";
+import { isReopening } from "@/lib/backtest/reopen";
 import { buildInput, macroCoverageNote, daySnap, sectorLabel, shiftDays, weekdays } from "@/lib/backtest/data";
 import { resetStoreStats, storeFlush, storeForget } from "@/lib/backtest/store";
 import { macroStoreNote, resetMacroStoreStats } from "@/lib/backtest/macrostore";
@@ -234,6 +235,7 @@ export function registerFundTools(server: McpServer) {
       description: [
         "Finds share splits, bonus issues, rights-issue ex-dates and other reference-price adjustments for given stocks:",
         "on an ex-date KRX measures the day's change from an adjusted reference price, so reference ÷ previous close is the factor (same rule as the backtest's adjusted prices).",
+        "A gap at the reopening after a long trading halt (10+ trading days, price set by the opening auction, no split or spin-off) is a real gain or loss: it is listed separately and the ledger must not be adjusted for it.",
         "For a paper ledger: new shares = shares ÷ factor, new average cost = average cost × factor (value unchanged).",
         "Args: codes (up to 30), start/end YYYYMMDD (at most 40 weekdays).",
       ].join(" "),
@@ -247,16 +249,19 @@ export function registerFundTools(server: McpServer) {
     async ({ codes, start, end }) => {
       try {
         const keys = { krx: resolveKrxKey(), fsc: optionalFscKey() };
-        const from = shiftDays(start, -7);
+        const from = shiftDays(start, -30); // far enough back to see a halt of MIN_HALT_DAYS trading days before start
         const days = weekdays(from, end);
-        if (days.length > 48) return textResult("기간이 너무 깁니다. start~end를 평일 40일 이내로 나눠 주세요.");
+        if (weekdays(start, end).length > 43) return textResult("기간이 너무 깁니다. start~end를 평일 40일 이내로 나눠 주세요.");
         const want = new Set(codes);
         const snaps = await mapLimit(days, 6, async (d) => {
-          const row = new Map<string, { close: number; base: number; name: string }>();
+          const row = new Map<string, { close: number; base: number; open: number | null; shares: number; name: string }>();
           for (const m of ["KOSPI", "KOSDAQ"] as const) {
             try {
               const s = await daySnap(keys, m, d, "auto", 0);
-              for (let i = 0; i < s.code.length; i++) if (want.has(s.code[i])) row.set(s.code[i], { close: s.close[i], base: s.base[i], name: s.name[i] });
+              for (let i = 0; i < s.code.length; i++) if (want.has(s.code[i])) {
+                const o = s.open?.[i];
+                row.set(s.code[i], { close: s.close[i], base: s.base[i], open: o !== undefined && o > 0 ? o : null, shares: s.cap[i] / s.close[i], name: s.name[i] });
+              }
             } catch {
               /* holiday or not published */
             }
@@ -264,26 +269,47 @@ export function registerFundTools(server: McpServer) {
           return { d, row };
         });
         const hits: (string | number)[][] = [];
+        const reopened: (string | number)[][] = [];
         for (const c of codes) {
           let prev: number | null = null;
+          let haltDays = 0;
+          let sharesBefore = NaN; // on the last day of trading before the current halt
           for (const { d, row } of snaps) {
             const x = row.get(c);
             if (!x || !(x.close > 0)) continue;
             if (prev !== null && d >= start && x.base > 0) {
               const ratio = x.base / prev;
-              if (Math.abs(ratio - 1) > 0.015 && ratio > 0.05 && ratio < 20)
+              if (Math.abs(ratio - 1) > 0.015 && ratio > 0.05 && ratio < 20 && isReopening({ ratio, base: x.base, open: x.open, haltDays, shares: x.shares / sharesBefore }))
+                reopened.push([x.name, c, d, `${ratio > 1 ? "+" : ""}${Math.round((ratio - 1) * 1000) / 10}%`, won(prev), won(x.base)]);
+              else if (Math.abs(ratio - 1) > 0.015 && ratio > 0.05 && ratio < 20)
                 hits.push([x.name, c, d, Math.round(ratio * 10000) / 10000, Math.round((1 / ratio) * 10000) / 10000, won(prev), won(x.base)]);
             }
             prev = x.close;
+            if (x.open === null) {
+              if (!haltDays && !Number.isFinite(sharesBefore)) sharesBefore = x.shares;
+              haltDays++;
+            } else {
+              haltDays = 0;
+              sharesBefore = x.shares;
+            }
           }
         }
         await storeFlush(10000);
+        const reopenedNote = reopened.length
+          ? [
+              `## 장기 거래정지 뒤 재개 (조정 아님)`,
+              mdTable(["종목", "코드", "재개일", "정지 전 종가 대비", "정지 전 종가", "재개 기준가"], reopened),
+              `분할이 아니라 실제 손익입니다. 장부의 수량과 평균단가를 바꾸지 않습니다.`,
+            ].join("\n")
+          : "";
+        if (!hits.length && reopenedNote) return textResult(reopenedNote);
         if (!hits.length) return textResult(`${start}~${end}: 대상 ${codes.length}종목에 기준가 조정(분할·무상증자·권리락 등)이 없습니다.`);
         return textResult(
           [
             `## 기준가 조정 (${start}~${end})`,
             mdTable(["종목", "코드", "조정일", "조정 계수", "주식 수 배수 (1÷계수)", "전일 종가", "조정 기준가"], hits),
             `장부 반영: 수량 = 수량 × (1÷계수) (정수로 반올림), 평균단가 = 평균단가 × 계수, 손절선도 같은 계수로 바뀝니다. 평가금액은 그대로입니다.`,
+            ...(reopenedNote ? ["", reopenedNote] : []),
           ].join("\n")
         );
       } catch (e) {

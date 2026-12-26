@@ -5,7 +5,7 @@
 //   ref     – recorded for reference only
 import { strFromU8, unzipSync } from "fflate";
 import { mapLimit } from "@/lib/krx";
-import { DART, dartJson, dartPace, dartStopAt } from "./dart";
+import { corpCodes, DART, dartJson, dartPace, dartStopAt } from "./dart";
 import { storeGet, storeSet, storeSetMerged } from "./store";
 import type { FilingEvent } from "./engine";
 
@@ -320,6 +320,8 @@ export interface EventStats {
   holderDocs?: number; // 5% reports the API did not have, read from the filing itself
   holderDocUnread?: number; // of those looked at, the summary could not be read (no score)
   holderDocSkipped?: number; // not read before the time limit or a DART error: the run is incomplete
+  delisted?: number; // filings of companies listed on the filing day and delisted since (marketEvents)
+  delistedUnchecked?: number; // of the "E" filings, those whose day had no prices to check the listing with (left out)
   delistRead?: number; // 상장폐지결정 / untitled market notices read from the filing
   delistMoves?: number; // of those, moves between markets (no block)
   delistUnread?: number; // the reason could not be read: a 상장폐지결정 stays a block
@@ -456,12 +458,12 @@ function toEvent(r: Classified, code: string): FilingEvent | null {
   };
 }
 
-async function listPages(key: string, params: Record<string, string>, parallel = 4): Promise<RawFiling[]> {
-  const first = await dartJson("list.json", { ...params, page_count: "100", page_no: "1" }, key);
+async function listPages(key: string, params: Record<string, string>, parallel = 4, fresh = false): Promise<RawFiling[]> {
+  const first = await dartJson("list.json", { ...params, page_count: "100", page_no: "1" }, key, fresh);
   const pages = Number(first.total_page ?? 1) || 1;
   const rest = Array.from({ length: Math.max(0, pages - 1) }, (_, i) => i + 2);
   const more = await mapLimit(rest, parallel, async (p) => {
-    const o = await dartJson("list.json", { ...params, page_count: "100", page_no: String(p) }, key);
+    const o = await dartJson("list.json", { ...params, page_count: "100", page_no: String(p) }, key, fresh);
     return (o.list ?? []) as RawFiling[];
   });
   return [((first.list ?? []) as RawFiling[]), ...more].flat();
@@ -482,6 +484,23 @@ export async function dailyMarketLists(key: string, from: string, to: string): P
     ({ d, cls }) => listPages(key, { bgn_de: d, end_de: d, corp_cls: cls }, 3)
   );
   return parts.flat();
+}
+
+// DART files every company under its status today, so a company delisted since then is in neither the KOSPI nor the KOSDAQ
+// list of a past day but under "E" (other), together with unlisted companies and funds. Only the types that hold scored
+// or blocking filings are asked for (B major reports, D holdings and tender offers, E other, I exchange filings), and
+// only companies in that day's KOSPI / KOSDAQ prices are kept. Not stored: a company moves to "E" when it is delisted.
+export type ListedOn = (date: string) => Promise<Set<string> | null>; // codes traded on that day (or the last trading day before it)
+export async function delistedFilings(key: string, from: string, to: string, listedOn: ListedOn): Promise<{ rows: RawFiling[]; unchecked: number }> {
+  const got = (await mapLimit(["B", "D", "E", "I"], 2, (ty) => listPages(key, { bgn_de: from, end_de: to, corp_cls: "E", pblntf_ty: ty }, 2, true))).flat();
+  const code = new Map([...(await corpCodes(key))].map(([stock, corp]) => [corp, stock]));
+  const rows = got
+    .map((r) => ({ ...r, stock_code: String(r.stock_code ?? "").trim() || code.get(r.corp_code) || "" }))
+    .filter((r) => r.stock_code);
+  const days = [...new Set(rows.map((r) => r.rcept_dt))];
+  const sets = new Map<string, Set<string> | null>();
+  await mapLimit(days, 4, async (d) => void sets.set(d, await listedOn(d)));
+  return { rows: rows.filter((r) => sets.get(r.rcept_dt)?.has(r.stock_code)), unchecked: rows.filter((r) => !sets.get(r.rcept_dt)).length };
 }
 
 // Backtest and live picks: every filing of each universe company over the period. Long past windows: one search per
@@ -600,10 +619,19 @@ export async function marketEvents(
   from: string,
   to: string,
   codes: Set<string> | null,
-  withRef: boolean
+  withRef: boolean,
+  listedOn?: ListedOn
 ): Promise<{ rows: Classified[]; stats: EventStats }> {
   const st: EventStats = { listed: 0, kept: 0, holderChecked: 0, contractChecked: 0, contractUnknown: 0, contractSkipped: 0, byKey: {} };
   const all = await dailyMarketLists(key, from, to);
+  if (listedOn) {
+    const seen = new Set(all.map((r) => r.rcept_no));
+    const del = await delistedFilings(key, from, to, listedOn);
+    const extra = del.rows.filter((r) => !seen.has(r.rcept_no));
+    st.delisted = extra.length;
+    st.delistedUnchecked = del.unchecked;
+    all.push(...extra);
+  }
   const rows: Classified[] = [];
   for (const r of all) {
     st.listed++;

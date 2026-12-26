@@ -1,11 +1,27 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { resolveDartKey } from "@/lib/context";
+import { optionalFscKey, resolveDartKey, resolveKrxKey } from "@/lib/context";
+import { daySnap, shiftDays } from "@/lib/backtest/data";
 import { errorResult, mdTable, textResult } from "@/lib/http";
 import { docText, marketEvents, parsePrelim } from "@/lib/backtest/events";
 import { storeFlush } from "@/lib/backtest/store";
 
 const ymd = z.string().regex(/^\d{8}$/);
+// Codes in the KOSPI and KOSDAQ prices of a day, or of the last trading day in the week before it. null = no prices.
+async function listedOn(date: string): Promise<Set<string> | null> {
+  for (let k = 0; k <= 7; k++) {
+    const d = shiftDays(date, -k);
+    if ([0, 6].includes(new Date(Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8))).getUTCDay())) continue;
+    try {
+      const keys = { krx: resolveKrxKey(), fsc: optionalFscKey() }; // no price key: null
+      const [p, q] = await Promise.all([daySnap(keys, "KOSPI", d, "auto", 0), daySnap(keys, "KOSDAQ", d, "auto", 0)]);
+      if (p.code.length && q.code.length) return new Set([...p.code, ...q.code]);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
 const ORDER = { block: 0, release: 1, score: 2, ref: 3 } as const;
 const KIND = { block: "⛔ 제외", release: "✅ 해제", score: "점수", ref: "참고" } as const;
 
@@ -24,7 +40,7 @@ export function registerDartEventTools(server: McpServer) {
         "lawsuit -5, treasury-share sale -5, merger/split -5, buyback/cancellation +5 (max +10), 5% holding report in the general form ±5",
         "by the change in stake (from DART's major-holding data), supply contract +5 at ≥10% of revenue / +10 at ≥30% (read from the filing), contract cancelled -10;",
         "REF: share exchange/transfer, filings about customers, affiliates or invested companies, a move from KOSDAQ to KOSPI (the reason is read from the filing), warrant expiry, overseas listings, preliminary earnings, insider trades, investment caution, everything else.",
-        "Give codes (6-digit stock codes) to keep only your universe or holdings. Needs dart_key in the connector URL.",
+        "Companies listed on the filing day but delisted since are included (their periodic reports and securities registrations are not). Give codes (6-digit stock codes) to keep only your universe or holdings. Needs dart_key in the connector URL.",
       ].join(" "),
       inputSchema: {
         start: ymd.describe("First filing date YYYYMMDD"),
@@ -39,7 +55,7 @@ export function registerDartEventTools(server: McpServer) {
         const d = (s: string) => Date.UTC(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8));
         if (end < start) throw new Error("end가 start보다 앞섭니다.");
         if ((d(end) - d(start)) / 86400000 > 31) throw new Error("기간은 31일 이내로 지정하세요.");
-        const { rows, stats } = await marketEvents(resolveDartKey(), start, end, codes?.length ? new Set(codes) : null, include_reference);
+        const { rows, stats } = await marketEvents(resolveDartKey(), start, end, codes?.length ? new Set(codes) : null, include_reference, listedOn);
         await storeFlush(15000).catch(() => undefined);
         rows.sort(
           (a, b) =>
@@ -50,7 +66,7 @@ export function registerDartEventTools(server: McpServer) {
         const out: string[] = [];
         out.push(`## DART 공시 이벤트 ${start} ~ ${end}${codes?.length ? ` (지정 ${codes.length}종목)` : " (KOSPI·KOSDAQ 전체)"}`);
         out.push(
-          `조회 ${stats.listed}건 → 표시 ${stats.kept}건 · 5% 보고 확인 ${stats.holderChecked}건 · 공급계약 원문 확인 ${stats.contractChecked}건(비율 미확인 ${stats.contractUnknown})`
+          `조회 ${stats.listed}건 → 표시 ${stats.kept}건 · 5% 보고 확인 ${stats.holderChecked}건 · 공급계약 원문 확인 ${stats.contractChecked}건(비율 미확인 ${stats.contractUnknown}) · 그 뒤 상장폐지된 회사의 공시 ${stats.delisted ?? 0}건 포함${stats.delistedUnchecked ? ` (상장 여부를 확인하지 못해 뺀 공시 ${stats.delistedUnchecked}건)` : ""}`
         );
         if (!rows.length) out.push("\n해당 공시가 없습니다.");
         else

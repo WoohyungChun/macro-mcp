@@ -15,6 +15,7 @@ import { corpEvents, type EventStats } from "./events";
 
 import { marcapDay, marcapLastError, type DaySnap, type Market } from "./marcap";
 import { FSC_FIRST_DATE, fscDay } from "./fsc";
+import { isReopening } from "./reopen";
 const KRX_HOSTS = ["https://data-dbg.krx.co.kr/svc/apis", "http://data-dbg.krx.co.kr/svc/apis"];
 const KRX_PATH: Record<Market, string> = { KOSPI: "/sto/stk_bydd_trd", KOSDAQ: "/sto/ksq_bydd_trd" };
 
@@ -464,6 +465,7 @@ export interface BuildReport {
   timings: Record<string, number>;
   universes: { date: string; kospi: number; kosdaq: number; holdco: number; added?: string[]; removed?: string[] }[];
   corporateActions: { name: string; date: string; ratio: number }[];
+  reopenings: { name: string; date: string; change: number }[]; // after a long halt: a real move (%), not adjusted
   missingFinancials: Record<string, string[]>;
   carriedFinancials: Record<string, number>;
   filings: number;
@@ -584,6 +586,23 @@ async function buildInputInner(keys: { krx: string; dart: string; ecos: string; 
     const px: Record<string, (number | null)[]> = {};
     const po: Record<string, (number | null)[]> = {};
     const corporateActions: BuildReport["corporateActions"] = [];
+    const reopenings: BuildReport["reopenings"] = [];
+    const sharesOn = (c: string, i: number): number => {
+      for (const s of byDay.get(dates[i])!) {
+        const k = s.code.indexOf(c);
+        if (k >= 0) return s.cap[k] / s.close[k];
+      }
+      return NaN;
+    };
+    // The gap at index `next` (previous price at index t) is a reopening after a long halt, not a split.
+    const reopened = (c: string, t: number, next: number, ratio: number): boolean => {
+      let h = t + 1;
+      while (h > 0 && close[c][h - 1] !== null && open[c][h - 1] === null) h--; // first day of the halt
+      const haltDays = t - h + 1;
+      if (haltDays < 1) return false;
+      const before = h > 0 && close[c][h - 1] !== null ? h - 1 : h;
+      return isReopening({ ratio, base: base[c][next] as number, open: open[c][next], haltDays, shares: sharesOn(c, next) / sharesOn(c, before) });
+    };
     for (const c of allCodes) {
       const cl = close[c];
       const adj: (number | null)[] = new Array(dates.length).fill(null);
@@ -596,8 +615,11 @@ async function buildInputInner(keys: { krx: string; dart: string; ecos: string; 
           const b = base[c][next];
           const ratio = b !== null ? b / (cl[t] as number) : 1;
           if (Math.abs(ratio - 1) > 0.015 && ratio > 0.05 && ratio < 20) {
-            factor *= ratio;
-            if (dates[next] >= lookStart) corporateActions.push({ name: stocks[c].name, date: dates[next], ratio: Math.round(ratio * 1000) / 1000 });
+            if (reopened(c, t, next, ratio)) reopenings.push({ name: stocks[c].name, date: dates[next], change: Math.round((ratio - 1) * 1000) / 10 });
+            else {
+              factor *= ratio;
+              if (dates[next] >= lookStart) corporateActions.push({ name: stocks[c].name, date: dates[next], ratio: Math.round(ratio * 1000) / 1000 });
+            }
           }
         }
         adj[t] = (cl[t] as number) * factor;
@@ -608,7 +630,7 @@ async function buildInputInner(keys: { krx: string; dart: string; ecos: string; 
       po[c] = adjO;
     }
     lap("prices", t1);
-    return { dates, px, po, corporateActions };
+    return { dates, px, po, corporateActions, reopenings };
 
 };
   const dartStage = async () => {
@@ -700,7 +722,7 @@ async function buildInputInner(keys: { krx: string; dart: string; ecos: string; 
     return snaps;
   };
   const [P, Dd, Mm, Ks] = await Promise.all([pricesStage(), dartStage(), macroStage(), kricsStage()]);
-  const { dates, px, po, corporateActions } = P;
+  const { dates, px, po, corporateActions, reopenings } = P;
   const { fin, sec, events, eventStats, prelims } = Dd;
   const { macro, kospi, hikes, macroCoverage } = Mm;
   // Every day the KOSPI index traded must have KRX prices; otherwise the run would silently skip days.
@@ -774,6 +796,7 @@ async function buildInputInner(keys: { krx: string; dart: string; ecos: string; 
     timings,
     universes: uniReport,
     corporateActions,
+    reopenings,
     missingFinancials: Object.fromEntries(
       Object.entries(fin.missing).map(([k, v]) => [k, v.filter((c) => !excluded[c]).map((c) => stocks[c]?.name ?? c)])
     ),
