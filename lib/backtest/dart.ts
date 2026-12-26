@@ -40,8 +40,9 @@ function storeSlot(path: string, params: Record<string, string>): { bucket: stri
   return null;
 }
 
-export async function dartJson(path: string, params: Record<string, string>, key: string): Promise<Record<string, unknown>> {
-  const slot = storeSlot(path, params);
+// fresh: neither read from nor written to the store (an answer that can change although its dates are past).
+export async function dartJson(path: string, params: Record<string, string>, key: string, fresh = false): Promise<Record<string, unknown>> {
+  const slot = fresh ? null : storeSlot(path, params);
   if (slot) {
     const hit = await storeGet<Record<string, unknown>>(slot.bucket, slot.key);
     if (hit) return hit;
