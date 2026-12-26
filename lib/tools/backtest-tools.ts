@@ -56,6 +56,7 @@ export function registerBacktestTools(server: McpServer) {
         scorecard: z.boolean().default(true).describe("Fund scorecard: return, volatility, Sharpe, Sortino, MDD, Calmar, longest underwater stretch, CVaR 5%, worst day/month, beta, Jensen alpha, tracking error, information ratio, monthly win rate, up/down capture, plus portfolio structure — for the fund, the earlier rules without the sector score, and KOSPI"),
         daily_csv: z.boolean().default(false).describe("Also output daily values (fund, earlier rules, KOSPI) as CSV, for joining several runs"),
         trend_test: z.boolean().default(false).describe("Also compare the 60-day trend score on (current rule) vs off (every name gets the same 20 points, so only ranking and selection change), with how often the two runs pick different names"),
+        sector_random: z.number().int().min(0).max(500).default(0).describe("Also run the fund this many times with the sector momentum points handed to randomly relabeled sectors (seeds 1..N, KSIC base run only), to see whether the real sector score beats luck; gives the rank of the real run and one CSV row per seed"),
         earn_test: z.boolean().default(false).describe("Also compare earnings-quality rules: one quarter over 50/60% of the last 4 quarters' operating profit -5/-10, latest quarter's operating profit below both the previous quarter and the same quarter a year earlier -5/-10, growth = median of the last 4 quarters' year-on-year growth, and combinations"),
         fix_test: z.boolean().default(false).describe("Also compare: no re-entry for one rebalance after a stop or disclosure sale, the NAV -10% rule also halving the next rebalance's equity target, and both"),
         sector_scheme: z.enum(["ksic", "krics"]).default("ksic").describe("Sector definition of the base run and its variants (sector score and 30% cap): ksic = DART industry code, 3 digits (the live fund's rule); krics = KRX industry group (KRICS level 2, from the KRX index site; membership on the end date and each universe date, dates before 2025-01-02 use 2025-01-02, stocks missing from the lists get the KRICS group most of their KSIC code belongs to)"),
@@ -74,7 +75,7 @@ export function registerBacktestTools(server: McpServer) {
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test, core_test, sector_test, sector_mom_test, sector_score, sector_scheme, krics_test, combo_test, theme_test, theme_patch, valuation_test, exec_test, fix_test, trend_test, earn_test, scorecard: wantScore, daily_csv }) => {
+    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test, core_test, sector_test, sector_mom_test, sector_score, sector_scheme, krics_test, combo_test, theme_test, theme_patch, valuation_test, exec_test, fix_test, trend_test, sector_random, earn_test, scorecard: wantScore, daily_csv }) => {
       try {
         resetStoreStats();
         storeForget();
@@ -229,6 +230,34 @@ export function registerBacktestTools(server: McpServer) {
             mdTable(["설정", "수익률 %", "MDD %", "변동성 %", "샤프", "거래", "손절", "편입(누적)", "그중 60일 고점 대비 -15% 이하"], rows),
             `'없음'은 60일 고점 대비 낙폭과 상관없이 모든 종목에 20점을 줘서 순위와 45점 기준에 추세가 영향을 주지 않게 한 것. 나머지 규칙은 같음. 결정일 ${dates}번에서 추세 점수가 있을 때만 뽑힌 종목은 모두 ${onlyOn}개(누적).`,
           ];
+        }
+        let rtest: string[] = [];
+        if (sector_random > 0) {
+          if (!sector_score || SRC === "krics") rtest = ["\n### 섹터 점수 무작위 비교\nsector_score=true, sector_scheme=ksic일 때만 계산합니다."];
+          else {
+            const t0 = Date.now();
+            const res: { seed: number; ret: number; mdd: number; sharpe: number }[] = [];
+            for (let seed = 1; seed <= sector_random && Date.now() - t0 < 120_000; seed++) {
+              const st = stats(runBacktest(input, { rebalance, sector: SEC, sectorShuffle: seed }).nav.map((x) => x.nav));
+              res.push({ seed, ret: st.ret, mdd: st.mdd, sharpe: st.sharpe });
+            }
+            const real = stats(base.nav.map((x) => x.nav));
+            const none = stats(runBacktest(input, { rebalance }).nav.map((x) => x.nav));
+            const at = (k: "ret" | "mdd" | "sharpe", q: number) => {
+              const v = res.map((x) => x[k]).sort((a, b) => a - b);
+              return v[Math.min(v.length - 1, Math.max(0, Math.round(q * (v.length - 1))))];
+            };
+            const row = (label: string, k: "ret" | "mdd" | "sharpe") => {
+              const n = res.filter((x) => x[k] >= real[k]).length; // MDD is negative, so higher is better for all three
+              return [label, real[k], none[k], at(k, 0.05), at(k, 0.5), at(k, 0.95), `${n} / ${res.length}`, Math.round((1000 * (n + 1)) / (res.length + 1)) / 10];
+            };
+            rtest = [
+              `\n### 섹터 점수 무작위 비교 (리밸런싱 ${rebalance}, 시드 1~${res.length}, ${Math.round((Date.now() - t0) / 1000)}초${res.length < sector_random ? `, 시간 제한으로 ${sector_random - res.length}개 생략` : ""})`,
+              mdTable(["지표", "실제 섹터 점수", "섹터 점수 없음", "무작위 하위 5%", "무작위 중간값", "무작위 상위 5%", "실제 이상인 무작위", "상위 몇 %"], [row("수익률 %", "ret"), row("MDD %", "mdd"), row("샤프", "sharpe")]),
+              "무작위: 업종끼리 이름표를 섞어 다른 업종의 모멘텀 점수를 받게 한 것(한 시드 안에서는 끝까지 같은 짝). 점수의 크기·개수·달마다 이어지는 정도는 거의 그대로이고 자기 업종의 모멘텀과의 연결만 끊음. 상위 몇 % = (실제 이상인 무작위 수 + 1) ÷ (무작위 수 + 1).",
+              "\n#### 시드별 결과 (CSV)\n```csv\nseed,ret,mdd,sharpe\n" + res.map((x) => `${x.seed},${x.ret},${x.mdd},${x.sharpe}`).join("\n") + "\n```",
+            ];
+          }
         }
         let etest: string[] = [];
         if (earn_test) {
@@ -623,6 +652,7 @@ export function registerBacktestTools(server: McpServer) {
         out.push(...xtest);
         out.push(...ftest);
         out.push(...dtest);
+        out.push(...rtest);
         out.push(...etest);
         out.push(...vtest);
         out.push(...mtest);
