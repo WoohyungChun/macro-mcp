@@ -16,7 +16,7 @@ export interface Rule {
   pts?: number;
   days?: number;
   extra?: boolean; // 5% holdings and supply contracts: can be switched off in a backtest variant
-  detail?: "holder" | "contract";
+  detail?: "holder" | "contract" | "delist" | "notice"; // the title is not enough: the filing itself is read
 }
 
 const PREFIX = /^\[[^\]]*\]/;
@@ -30,7 +30,7 @@ export function classify(rawTitle: string, filer?: string, corp?: string): Rule 
 
   if (/종속회사의주요경영사항|자회사의주요경영사항/.test(t)) return ref("subsidiary", "자회사 공시");
   // About someone else (a customer, subsidiary, affiliate) or about an overseas listing / a move between markets.
-  if (/거래처|매출처|채무자|종속회사|자회사|관계회사|계열회사/.test(t)) return ref("other_party", "거래처·계열사 관련");
+  if (/거래처|매출처|채무자|종속회사|자회사|관계회사|계열회사|출자법인/.test(t)) return ref("other_party", "거래처·계열사 관련");
   if (/피보증|보증법인|담보법인/.test(t)) return ref("other_party", "거래처·계열사 관련");
   if (/해외증권시장|해외상장|이전상장|상장폐지승인을위한/.test(t)) return ref("listing_move", "해외상장·이전상장·자진상폐 안건");
 
@@ -39,6 +39,10 @@ export function classify(rawTitle: string, filer?: string, corp?: string): Rule 
   if (/관리종목(지정)?해제/.test(t)) return { kind: "release", key: "admin", label: "관리종목 해제" };
   if (/상장적격성|실질심사|상장폐지/.test(t) && /대상제외|제외결정|미해당|해당되지|해당없음|비해당|상장유지|사유해소/.test(t))
     return { kind: "release", key: "delist", label: "실질심사 해당 없음·상장유지" };
+  // "기타시장안내(기업심사위원회 심의결과 및 상장유지 결정 안내)": the review ended and the listing stays.
+  if (/기업심사위원회|시장위원회/.test(t) && /상장유지결정/.test(t)) return { kind: "release", key: "delist", label: "실질심사 해당 없음·상장유지" };
+  // A notice with no subject in its title: the subject is inside the filing (see noticeRelease).
+  if (t === "기타시장안내") return { ...ref("notice", "기타"), detail: "notice" };
 
   // blocks
   // Share exchange: the filing cannot tell the parent from the company being absorbed, so it is reference only;
@@ -49,6 +53,10 @@ export function classify(rawTitle: string, filer?: string, corp?: string): Rule 
     return self ? { kind: "score", key: "buyback", label: "자기주식 공개매수", pts: 5 } : { kind: "block", key: "deal", label: "공개매수", days: 180 };
   }
   if (/상장폐지|상장적격성|실질심사|개선기간/.test(t) && /우려/.test(t)) return ref("delist_warn", "상장폐지 우려 안내");
+  // Expiry of a warrant (e.g. "두산중공업 2WR의 신주인수권 행사기간 만료 및 상장폐지 예고"): the shares stay listed.
+  if (/상장폐지/.test(t) && /신주인수권|[0-9]WR/.test(t) && !/상장적격성|실질심사|개선기간|형식적/.test(t)) return ref("warrant_expiry", "신주인수권 상장폐지");
+  // The company's own decision to delist: also filed when it only moves from KOSDAQ to KOSPI (see isMarketMove).
+  if (t === "상장폐지결정") return { kind: "block", key: "delist", label: "상장폐지·실질심사", days: 365, detail: "delist" };
   if (/상장폐지|상장적격성|실질심사|개선기간/.test(t) && !/취소|사유해소|미해당|해당되지|해당없음|비해당|대상제외|제외결정/.test(t))
     return { kind: "block", key: "delist", label: "상장폐지·실질심사", days: 365 };
   if (/관리종목지정/.test(t) && !/우려|해제/.test(t)) return { kind: "block", key: "admin", label: "관리종목 지정", days: 365 };
@@ -187,6 +195,22 @@ export async function contractRatio(key: string, rcept: string): Promise<number 
   return v;
 }
 
+// ---------- delisting filings whose title is not enough
+// "상장폐지결정": 2. 상장폐지신청 사유 "한국거래소 유가증권시장 이전상장에 따른 코스닥시장 상장폐지" is a move between markets.
+// null = the reason was not found (the block stays).
+export function isMarketMove(text: string): boolean | null {
+  const why = /상장폐지\s*신청\s*사유\s*(.{1,300}?)\s*3\.\s*투자자/.exec(text)?.[1];
+  return why ? /이전\s*상장/.test(why) : null;
+}
+// "기타시장안내" with no subject in the title: only its subject line is read ("제목 ... 안내"), because the body also says
+// what would happen "if" the review does not apply. True when the subject says the review ended with the listing kept.
+export function noticeRelease(text: string): boolean {
+  const subject = /제목\s*:?\s*(.{1,150}?안내)/.exec(text)?.[1];
+  if (!subject) return false;
+  const r = classify(`기타시장안내(${subject})`);
+  return r.kind === "release" && r.key === "delist";
+}
+
 // ---------- 5% holding reports read from the filing itself
 // DART's majorstock API only goes back about two years (and misses a few recent filings), so older reports are read from
 // the summary at the top of the filing: "보유주식등의 수 및 보유비율 ... 직전 보고서 <shares> <ratio> 이번 보고서 <shares> <ratio>".
@@ -296,10 +320,44 @@ export interface EventStats {
   holderDocs?: number; // 5% reports the API did not have, read from the filing itself
   holderDocUnread?: number; // of those looked at, the summary could not be read (no score)
   holderDocSkipped?: number; // not read before the time limit or a DART error: the run is incomplete
+  delistRead?: number; // 상장폐지결정 / untitled market notices read from the filing
+  delistMoves?: number; // of those, moves between markets (no block)
+  delistUnread?: number; // the reason could not be read: a 상장폐지결정 stays a block
+  delistSkipped?: number; // not read before the time limit: the run is incomplete
 }
 
 // Fills pts for holder / contract filings. Contracts stop being read after the deadline.
 async function resolveDetails(key: string, rows: Classified[], deadline: number, st: EventStats) {
+  // A few filings per run, read first: they decide whether a company is left out for a year.
+  await mapLimit(rows.filter((r) => r.rule.detail === "delist" || r.rule.detail === "notice"), 8, async (r) => {
+    const late = () => Date.now() > dartStopAt() - 5000;
+    const text = late() ? null : await docText(key, r.rcept_no);
+    if (text === null) {
+      if (late()) {
+        textCache.delete(r.rcept_no);
+        st.delistSkipped = (st.delistSkipped ?? 0) + 1;
+      } else st.delistUnread = (st.delistUnread ?? 0) + 1;
+      r.note = "원문 미확인";
+      return;
+    }
+    st.delistRead = (st.delistRead ?? 0) + 1;
+    if (r.rule.detail === "notice") {
+      if (noticeRelease(text)) {
+        r.rule = { kind: "release", key: "delist", label: "실질심사 해당 없음·상장유지" };
+        r.note = "원문 제목에서 확인";
+      }
+      return;
+    }
+    const move = isMarketMove(text);
+    if (move === null) {
+      st.delistUnread = (st.delistUnread ?? 0) + 1;
+      r.note = "사유 미확인";
+    } else if (move) {
+      st.delistMoves = (st.delistMoves ?? 0) + 1;
+      r.rule = { kind: "ref", key: "listing_move", label: "해외상장·이전상장·자진상폐 안건" };
+      r.note = "이전상장(원문)";
+    }
+  });
   const holders = rows.filter((r) => r.rule.detail === "holder");
   const corps = [...new Set(holders.map((r) => r.corp_code))];
   const loaded = new Set<string>();
@@ -480,15 +538,22 @@ export async function corpEvents(
   const codeOf = new Map(corps.map((c) => [c.corp, c.code]));
   const rows: Classified[] = [];
   const prelimRows: RawFiling[] = [];
+  const notices: Classified[] = [];
   for (const r of lists.flat()) {
     st.listed++;
     const rule = classify(String(r.report_nm ?? ""), r.flr_nm, r.corp_name);
     if (rule.kind === "ref") {
       if (withPrelim && rule.key === "prelim" && !/^\[/.test(String(r.report_nm ?? "").trim())) prelimRows.push(r);
+      if (rule.detail === "notice") notices.push({ ...r, rule });
       continue;
     }
     rows.push({ ...r, rule });
   }
+  // An untitled notice matters only when it can end a delisting block that came before it.
+  const blockFrom = new Map<string, string>();
+  for (const r of rows)
+    if (r.rule.kind === "block" && r.rule.key === "delist" && !(blockFrom.get(r.corp_code)! <= r.rcept_dt)) blockFrom.set(r.corp_code, r.rcept_dt);
+  rows.push(...notices.filter((r) => blockFrom.get(r.corp_code)! <= r.rcept_dt));
   // Preliminary earnings first (one per company and quarter, the consolidated filing when there are both).
   const prelims: Prelim[] = [];
   if (withPrelim) {

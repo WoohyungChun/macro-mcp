@@ -83,6 +83,12 @@ export function registerBacktestTools(server: McpServer) {
         const keys = { krx: resolveKrxKey(), dart: resolveDartKey(), ecos: resolveEcosKey(), fred: resolveFredKey(), fsc: optionalFscKey() };
         const { input, report } = await buildInput(keys, { start, end, universeDates: universe_dates, kospiN: kospi_n, kosdaqN: kosdaq_n, krxParallel: krx_parallel, eventBudgetMs: event_budget_sec * 1000, priceSource: price_source, prelim: prelim_test, krics: sector_scheme === "krics" || krics_test || combo_test, themes: theme_test, themeBudgetMs: 40000, themePatch: theme_patch ? JSON.parse(theme_patch) : undefined });
         const t = Date.now();
+        if ((report.eventStats.delistSkipped ?? 0) > 0) {
+          await storeFlush(25000).catch(() => undefined);
+          throw new Error(
+            `상장폐지 관련 공시 원문을 시간 안에 다 읽지 못했습니다: ${report.eventStats.delistSkipped}건 남음. 읽은 것은 저장했으니 같은 설정으로 다시 실행하면 이어서 읽습니다.`
+          );
+        }
         if ((report.eventStats.holderSkipped ?? 0) > 0) {
           await storeFlush(25000).catch(() => undefined);
           throw new Error(
@@ -728,7 +734,7 @@ export function registerBacktestTools(server: McpServer) {
         out.push(`- 딜·가격고정으로 제외된 종목 ${blockedNames.size}개: ${[...blockedNames].slice(0, 30).join(", ") || "없음"}`);
         const es = report.eventStats;
         out.push(
-          `- 공시: 조회 ${es.listed}건 중 반영 ${es.kept}건 (${Object.entries(es.byKey).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(", ")}) · 5% 보고 확인 ${es.holderChecked}건(DART API에 없어 원문으로 읽음 ${es.holderDocs ?? 0}건, 읽지 못함 ${es.holderDocUnread ?? 0}건) · 공급계약 원문 확인 ${es.contractChecked}건(비율 미확인 ${es.contractUnknown}, 시간 제한으로 생략 ${es.contractSkipped})`
+          `- 공시: 조회 ${es.listed}건 중 반영 ${es.kept}건 (${Object.entries(es.byKey).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(", ")}) · 5% 보고 확인 ${es.holderChecked}건(DART API에 없어 원문으로 읽음 ${es.holderDocs ?? 0}건, 읽지 못함 ${es.holderDocUnread ?? 0}건) · 공급계약 원문 확인 ${es.contractChecked}건(비율 미확인 ${es.contractUnknown}, 시간 제한으로 생략 ${es.contractSkipped}) · 상장폐지 관련 원문 확인 ${es.delistRead ?? 0}건(이전상장이라 제외하지 않음 ${es.delistMoves ?? 0}, 사유 미확인 ${es.delistUnread ?? 0})`
         );
         out.push(`- 반영 공시 ${report.filings}건 · 기준금리 인상일 ${report.hikes.join(", ") || "없음"}`);
         out.push(`- 매크로 자료: 기간 내 ${report.macroCoverage.weeks}주 중 미국 신호 3개를 판단한 주 ${report.macroCoverage.used}주${report.macroCoverage.hyFrom ? ` · 하이일드 스프레드 ${report.macroCoverage.hyFrom}부터` : ""}`);
