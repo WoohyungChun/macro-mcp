@@ -155,7 +155,14 @@ Paper research only.`,
           badDelistZero: a.bad_delist_zero,
         };
         const es = report.eventStats;
-        const skipTxt = dart === "full" ? `공급계약 원문: ${es.contractChecked}건 읽음, 시간 제한으로 생략 ${es.contractSkipped}건${es.contractSkipped ? " (생략된 계약은 0점 처리됨. 같은 설정으로 다시 부르면 이어서 읽음)" : ""}` : "";
+        // A filing score with holes is not a result: stop, keep what was read, and let the next run continue.
+        if (signals.some((x) => x.name === "disclosure") && (es.contractSkipped > 0 || (es.holderDocSkipped ?? 0) > 0 || (es.holderSkipped ?? 0) > 0)) {
+          await storeFlush(25000).catch(() => undefined);
+          return textResult(
+            `공시 원문을 시간 안에 다 읽지 못해 계산을 멈췄습니다. 공급계약 ${es.contractSkipped}건, 5% 대량보유 보고서 ${es.holderDocSkipped ?? 0}건, 대량보유 조회 실패 ${es.holderSkipped ?? 0}개 회사 남음. 읽은 것은 저장했으니 같은 설정으로 다시 부르면 이어서 읽습니다.`
+          );
+        }
+        const skipTxt = dart === "full" ? `공급계약 원문: ${es.contractChecked}건 읽음, 시간 제한으로 생략 ${es.contractSkipped}건 · 5% 보고 ${es.holderChecked}건 확인(DART API에 없어 원문으로 읽음 ${es.holderDocs ?? 0}건, 읽지 못함 ${es.holderDocUnread ?? 0}건, 생략 ${es.holderDocSkipped ?? 0}건)` : "";
         if (a.count_only) {
           const rows = countStrategy(input, recipe);
           await storeFlush(20000).catch(() => undefined);

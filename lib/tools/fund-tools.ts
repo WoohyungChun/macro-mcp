@@ -214,7 +214,10 @@ export function registerFundTools(server: McpServer) {
         if (mnote) out.push(mnote);
         const msNote = macroStoreNote();
         if (msNote) out.push(msNote);
-        out.push(`소요 시간 ${report.timings.total}초 · 공시 ${report.filings}건 반영`);
+        const hs = report.eventStats;
+        out.push(`소요 시간 ${report.timings.total}초 · 공시 ${report.filings}건 반영 · 5% 보고 ${hs.holderChecked}건 확인(DART API에 없어 원문으로 읽음 ${hs.holderDocs ?? 0}건, 읽지 못함 ${hs.holderDocUnread ?? 0}건)`);
+        if ((hs.holderDocSkipped ?? 0) + (hs.holderSkipped ?? 0) + hs.contractSkipped > 0)
+          out.push(`⚠️ 공시 원문을 다 읽지 못했습니다: 5% 보고서 ${hs.holderDocSkipped ?? 0}건, 대량보유 조회 실패 ${hs.holderSkipped ?? 0}개 회사, 공급계약 ${hs.contractSkipped}건. 읽은 것은 저장하니 같은 설정으로 한 번 더 부르세요.`);
         out.push(`\n규칙은 fund_backtest 기본 실행과 같습니다. 모의 운용 참고 자료이며 투자 조언이 아닙니다.`);
         await storeFlush(15000);
         return textResult(out.join("\n"));

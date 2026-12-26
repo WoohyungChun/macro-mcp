@@ -6,7 +6,7 @@
 import { strFromU8, unzipSync } from "fflate";
 import { mapLimit } from "@/lib/krx";
 import { DART, dartJson, dartPace, dartStopAt } from "./dart";
-import { storeGet, storeSet } from "./store";
+import { storeGet, storeSet, storeSetMerged } from "./store";
 import type { FilingEvent } from "./engine";
 
 export interface Rule {
@@ -127,6 +127,29 @@ export function decodeXml(b: Uint8Array): string {
   }
 }
 
+// null = not fetched. onMissing is called when DART itself says the filing has no file (status 014), which is final.
+async function fetchDocText(key: string, rcept: string, onMissing?: () => void): Promise<string | null> {
+  try {
+    await dartPace();
+    const res = await fetch(`${DART}/document.xml?crtfc_key=${encodeURIComponent(key)}&rcept_no=${rcept}`, { signal: AbortSignal.timeout(Math.max(2000, Math.min(20000, dartStopAt() - Date.now()))) });
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (!(buf[0] === 0x50 && buf[1] === 0x4b)) {
+      if (/<status>\s*014\s*<\/status>/.test(new TextDecoder().decode(buf.subarray(0, 2000)))) onMissing?.();
+      return null;
+    }
+    return Object.values(unzipSync(buf))
+      .map(decodeXml)
+      .join(" ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&nbsp;|&#160;/g, " ")
+      .replace(/&amp;/g, "&")
+      .replace(/\s+/g, " ");
+  } catch {
+    return null;
+  }
+}
+
 // Plain text of a filing (document.xml is a zip of the filing's XML parts).
 const textCache = new Map<string, string | null>();
 export async function docText(key: string, rcept: string): Promise<string | null> {
@@ -137,24 +160,7 @@ export async function docText(key: string, rcept: string): Promise<string | null
     textCache.set(rcept, stored);
     return stored;
   }
-  let t: string | null = null;
-  try {
-    await dartPace();
-    const res = await fetch(`${DART}/document.xml?crtfc_key=${encodeURIComponent(key)}&rcept_no=${rcept}`, { signal: AbortSignal.timeout(Math.max(2000, Math.min(20000, dartStopAt() - Date.now()))) });
-    const buf = new Uint8Array(await res.arrayBuffer());
-    if (buf[0] === 0x50 && buf[1] === 0x4b) {
-      t = Object.values(unzipSync(buf))
-        .map(decodeXml)
-        .join(" ")
-        .replace(/<style[\s\S]*?<\/style>/gi, " ")
-        .replace(/<[^>]+>/g, " ")
-        .replace(/&nbsp;|&#160;/g, " ")
-        .replace(/&amp;/g, "&")
-        .replace(/\s+/g, " ");
-    }
-  } catch {
-    t = null;
-  }
+  let t = await fetchDocText(key, rcept);
   if (t !== null) {
     t = t.slice(0, 60000);
     void storeSet(bucketName, rcept, t);
@@ -179,6 +185,36 @@ export async function contractRatio(key: string, rcept: string): Promise<number 
   }
   docCache.set(rcept, v);
   return v;
+}
+
+// ---------- 5% holding reports read from the filing itself
+// DART's majorstock API only goes back about two years (and misses a few recent filings), so older reports are read from
+// the summary at the top of the filing: "보유주식등의 수 및 보유비율 ... 직전 보고서 <shares> <ratio> 이번 보고서 <shares> <ratio>".
+// A new report has "-" for the previous one, which the API counts as a change from 0.
+export function parseHolderChange(text: string): { prev: number; cur: number } | null {
+  const V = "([0-9][0-9,]*(?:\\.[0-9]+)?|\\.[0-9]+|-)\\s*%?";
+  const m = new RegExp(`보유주식등의\\s*수\\s*및\\s*보유비율\\s+보유주식등의\\s*수\\s+보유비율\\s+직전\\s*보고서\\s+${V}\\s+${V}\\s+이번\\s*보고서\\s+${V}\\s+${V}(?=\\s)`).exec(text.replace(/&cr;/g, " "));
+  if (!m) return null;
+  const [prevN, prevR, curN, curR] = m.slice(1, 5).map((x) => (x === "-" ? null : Number(x.replace(/,/g, ""))));
+  if (curN === null || curR === null) return null; // the reported holding itself is missing
+  if ((prevN === null) !== (prevR === null)) return null;
+  const prev = prevR ?? 0;
+  if (!Number.isFinite(prev) || !Number.isFinite(curR) || prev > 100 || curR > 100) return null;
+  return { prev, cur: curR };
+}
+
+// Only the two ratios are stored (one small object per year of filings), not the text.
+type HolderChange = { prev: number; cur: number };
+async function holderChange(key: string, rcept: string): Promise<HolderChange | "unreadable" | null> {
+  const bucketName = `dart/holder/${rcept.slice(0, 4)}`;
+  const hit = await storeGet<[number, number] | "x">(bucketName, rcept);
+  if (hit !== undefined) return hit === "x" ? "unreadable" : { prev: hit[0], cur: hit[1] };
+  let missing = false;
+  const text = await fetchDocText(key, rcept, () => (missing = true));
+  if (text === null && !missing) return null; // not fetched: try again in another run
+  const v = text === null ? null : parseHolderChange(text);
+  await storeSetMerged(bucketName, rcept, v ? [v.prev, v.cur] : "x", (_remote, local) => local);
+  return v ?? "unreadable";
 }
 
 // ---------- preliminary earnings (영업(잠정)실적(공정공시))
@@ -257,22 +293,32 @@ export interface EventStats {
   listJobs?: number; // company-year filing searches asked for
   listSkipped?: number; // of those, not fetched (time limit or DART error): the run is incomplete
   holderSkipped?: number; // companies whose 5% holding reports could not be read
+  holderDocs?: number; // 5% reports the API did not have, read from the filing itself
+  holderDocUnread?: number; // of those looked at, the summary could not be read (no score)
+  holderDocSkipped?: number; // not read before the time limit or a DART error: the run is incomplete
 }
 
 // Fills pts for holder / contract filings. Contracts stop being read after the deadline.
 async function resolveDetails(key: string, rows: Classified[], deadline: number, st: EventStats) {
   const holders = rows.filter((r) => r.rule.detail === "holder");
   const corps = [...new Set(holders.map((r) => r.corp_code))];
+  const loaded = new Set<string>();
   await mapLimit(corps, 8, async (corp) => {
     try {
       await holderRows(key, corp);
+      loaded.add(corp);
     } catch {
       st.holderSkipped = (st.holderSkipped ?? 0) + 1; // left unresolved
     }
   });
+  const fromDoc: Classified[] = [];
   for (const r of holders) {
     const h = holderCache.get(r.corp_code)?.get(r.rcept_no);
     st.holderChecked++;
+    if (loaded.has(r.corp_code) && (!h || (h.tp !== "약식" && !Number.isFinite(h.irds)))) {
+      fromDoc.push(r);
+      continue;
+    }
     if (!h || h.tp === "약식" || !Number.isFinite(h.irds)) {
       r.rule = { kind: "ref", key: "holder_ref", label: "5% 보유(변동 미미)" };
       continue;
@@ -311,6 +357,27 @@ async function resolveDetails(key: string, rows: Classified[], deadline: number,
     r.note = `매출액 대비 ${v}%`;
     if (v >= 30) r.pts = 10;
     else if (v >= 10) r.pts = 5;
+    else r.rule = { ...r.rule, kind: "ref" };
+  });
+  // 5% reports the API does not have: read the filings, after the contracts, with the time that is left.
+  const holderStop = Math.min(deadline + 40000, dartStopAt() - 8000);
+  await mapLimit(fromDoc, 8, async (r) => {
+    const v = Date.now() > holderStop ? null : await holderChange(key, r.rcept_no);
+    if (v === null) {
+      st.holderDocSkipped = (st.holderDocSkipped ?? 0) + 1;
+      r.rule = { kind: "ref", key: "holder_ref", label: "5% 보유(원문 미확인)" };
+      return;
+    }
+    st.holderDocs = (st.holderDocs ?? 0) + 1;
+    if (v === "unreadable") {
+      st.holderDocUnread = (st.holderDocUnread ?? 0) + 1;
+      r.rule = { kind: "ref", key: "holder_ref", label: "5% 보유(변동 미확인)" };
+      return;
+    }
+    const d = Math.round((v.cur - v.prev) * 100) / 100;
+    r.note = `${v.cur}% (${d >= 0 ? "+" : ""}${d}%p, 원문)`;
+    if (d >= 1) r.pts = 5;
+    else if (d <= -1) r.pts = -5;
     else r.rule = { ...r.rule, kind: "ref" };
   });
 }
