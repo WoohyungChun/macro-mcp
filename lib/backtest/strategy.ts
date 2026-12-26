@@ -9,10 +9,10 @@
 
 import { scoreQuality, stats, type EngineInput, type FilingEvent } from "./engine";
 
-export type SignalName = "momentum" | "low_vol" | "reversal" | "size" | "quality" | "disclosure";
+export type SignalName = "momentum" | "low_vol" | "reversal" | "size" | "quality" | "disclosure" | "high_prox" | "ma_gap" | "rsi";
 export interface Signal {
   name: SignalName;
-  lookback?: number; // trading days (momentum default 126, low_vol 60, reversal 21)
+  lookback?: number; // trading days (momentum default 126, low_vol 60, reversal 21, high_prox 252, ma_gap 200, rsi 14)
   skip?: number; // momentum: most recent trading days left out (default 0)
   weight?: number; // weight in the combined rank (default 1)
   direction?: "high" | "low"; // which end is better; defaults below
@@ -25,6 +25,7 @@ export interface Recipe {
   weighting: "equal" | "invvol";
   rebalance: "week" | "month" | "quarter";
   tranches: number; // 1 = one portfolio; T = T sleeves rebalancing in turn (each every T-th rebalance date)
+  aboveMaDays?: number; // only names whose close is above their own N-day average at the decision
   marketFilter?: { maDays: number; exposureBelow: number }; // KOSPI below its N-day average at a decision -> equity share
   stopPct: number | null; // per-name stop below the average cost, null = none
   costBuy: number;
@@ -60,8 +61,8 @@ export interface StrategyResult {
   warnings: string[];
 }
 
-const DEFAULT_LOOKBACK: Record<SignalName, number> = { momentum: 126, low_vol: 60, reversal: 21, size: 0, quality: 0, disclosure: 0 };
-const DEFAULT_DIR: Record<SignalName, "high" | "low"> = { momentum: "high", low_vol: "low", reversal: "low", size: "high", quality: "high", disclosure: "high" };
+const DEFAULT_LOOKBACK: Record<SignalName, number> = { momentum: 126, low_vol: 60, reversal: 21, size: 0, quality: 0, disclosure: 0, high_prox: 252, ma_gap: 200, rsi: 14 };
+const DEFAULT_DIR: Record<SignalName, "high" | "low"> = { momentum: "high", low_vol: "low", reversal: "low", size: "high", quality: "high", disclosure: "high", high_prox: "high", ma_gap: "high", rsi: "low" };
 
 export function signalNeeds(sig: Signal): number {
   const L = sig.lookback ?? DEFAULT_LOOKBACK[sig.name];
@@ -205,6 +206,18 @@ export function runStrategy(input: EngineInput, recipe: Recipe, capital = 1e8, c
       if (!quality) qCache.set(key, (quality = scoreQuality(u.codes, f.data, input.excluded)));
       cands = cands.filter((c) => quality!.scores[c]);
     }
+    // closes of the last n days ending at the decision, null when over a fifth of them are missing
+    const window = (c: string, n: number): number[] | null => {
+      if (d - n + 1 < 0) return null;
+      const v = px[c].slice(d - n + 1, d + 1).filter((x): x is number => x !== null && x > 0);
+      return v.length >= n * 0.8 ? v : null;
+    };
+    if (recipe.aboveMaDays) {
+      cands = cands.filter((c) => {
+        const v = window(c, recipe.aboveMaDays as number);
+        return !!v && (px[c][d] as number) > v.reduce((x, y) => x + y, 0) / v.length;
+      });
+    }
     const raw = (s: Signal, c: string): number | null => {
       const L = s.lookback ?? DEFAULT_LOOKBACK[s.name];
       const a = px[c];
@@ -234,6 +247,27 @@ export function runStrategy(input: EngineInput, recipe: Recipe, capital = 1e8, c
           return quality?.scores[c]?.q ?? null;
         case "disclosure":
           return hasEvents ? eventScore(c, dec) : null;
+        case "high_prox": {
+          // close / highest close of the window (1 = at the high)
+          const v = window(c, L);
+          return v ? (a[d] as number) / v.reduce((x, y) => Math.max(x, y), 0) : null;
+        }
+        case "ma_gap": {
+          const v = window(c, L);
+          return v ? (a[d] as number) / (v.reduce((x, y) => x + y, 0) / v.length) - 1 : null;
+        }
+        case "rsi": {
+          // simple-average RSI over the window's daily changes, 0..100
+          const v = window(c, L + 1);
+          if (!v) return null;
+          let up = 0, down = 0;
+          for (let k = 1; k < v.length; k++) {
+            const ch = v[k] - v[k - 1];
+            if (ch > 0) up += ch;
+            else down -= ch;
+          }
+          return up + down > 0 ? (100 * up) / (up + down) : 50;
+        }
       }
     };
     let ranked: { code: string; score: number }[];

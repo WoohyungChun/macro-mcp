@@ -10,7 +10,7 @@ import { resetMacroStoreStats } from "@/lib/backtest/macrostore";
 
 const ymd = z.string().regex(/^\d{8}$/);
 const signalArg = z.object({
-  name: z.enum(["momentum", "low_vol", "reversal", "size", "quality", "disclosure"]),
+  name: z.enum(["momentum", "low_vol", "reversal", "size", "quality", "disclosure", "high_prox", "ma_gap", "rsi"]),
   lookback: z.number().int().min(5).max(260).optional(),
   skip: z.number().int().min(0).max(63).optional(),
   weight: z.number().min(0.1).max(10).optional(),
@@ -43,7 +43,7 @@ function describe(r: Recipe): string {
     : "점수 없음 (유니버스 전 종목 동일가중)";
   return [
     `점수 재료: ${sig}`,
-    `종목 수 ${r.topN}${r.perSectorTop ? ` · 업종별 시가총액 상위 ${r.perSectorTop}개만 후보` : ""}${r.sectorMax ? ` · 한 업종 최대 ${r.sectorMax}종목` : ""}`,
+    `종목 수 ${r.topN}${r.aboveMaDays ? ` · 자기 ${r.aboveMaDays}일 평균 위 종목만` : ""}${r.perSectorTop ? ` · 업종별 시가총액 상위 ${r.perSectorTop}개만 후보` : ""}${r.sectorMax ? ` · 한 업종 최대 ${r.sectorMax}종목` : ""}`,
     `비중 ${r.weighting === "equal" ? "동일가중" : "변동성 역가중(20일)"} · 리밸런싱 ${({ week: "매주", month: "매월", quarter: "분기" } as const)[r.rebalance]}${r.tranches > 1 ? ` · ${r.tranches}개 묶음 교대` : ""}`,
     `시장 필터 ${r.marketFilter ? `KOSPI가 ${r.marketFilter.maDays}일 평균 아래면 주식 ${Math.round(r.marketFilter.exposureBelow * 100)}%` : "없음"} · 손절 ${r.stopPct === null ? "없음" : `-${Math.round(r.stopPct * 100)}%`} · 비용 매수 ${r.costBuy * 100}% / 매도 ${r.costSell * 100}%`,
   ].join("\n");
@@ -70,7 +70,11 @@ Recipe:
   - signals: ranked among the candidates and averaged by weight (empty = equal-weight universe):
       momentum (lookback default 126 trading days, skip = recent days left out), low_vol (60), reversal (21),
       size (market cap on the universe date), quality (fund quality score; names failing its filters drop out),
-      disclosure (90-day DART filing score). direction overrides which end is better.
+      disclosure (90-day DART filing score),
+      high_prox (close / highest close of the last 252 days, high = near the 52-week high),
+      ma_gap (close vs its own 200-day average, high = further above), rsi (14-day RSI, low = oversold first).
+      direction overrides which end is better.
+  - above_ma_days: keep only names whose close is above their own N-day average (a trend condition before ranking)
   - top_n (with optional top_n_compare for other counts), per_sector_top, sector_max, weighting equal|invvol,
     rebalance week|month|quarter, tranches (staggered sleeves), market_filter, stop_pct, costs
   - max_date: refuse a period that reaches past this date (keeps a holdout period locked)
@@ -92,6 +96,7 @@ Paper research only.`,
         weighting: z.enum(["equal", "invvol"]).default("equal"),
         rebalance: z.enum(["week", "month", "quarter"]).default("month"),
         tranches: z.number().int().min(1).max(4).default(1),
+        above_ma_days: z.number().int().min(5).max(250).optional().describe("Only names closing above their own N-day average at the decision"),
         market_filter: z.object({ ma_days: z.number().int().min(20).max(250), exposure_below: z.number().min(0).max(1) }).optional(),
         stop_pct: z.number().min(0.02).max(0.5).nullable().default(null),
         cost_buy: z.number().min(0).max(0.01).default(0.001),
@@ -127,7 +132,7 @@ Paper research only.`,
         uni = [...new Set(uni)].sort();
         if (uni[0] > a.start) uni = [a.start, ...uni];
         const signals = a.signals as Signal[];
-        const needs = Math.max(0, ...signals.map(signalNeeds));
+        const needs = Math.max(0, a.above_ma_days ?? 0, ...signals.map(signalNeeds));
         const lookbackDays = Math.max(200, Math.ceil(needs * 1.5) + 30);
         const usesFin = signals.some((s) => s.name === "quality" || s.name === "disclosure");
         const dart = usesFin ? "full" : a.per_sector_top || a.sector_max ? "sector" : "none";
@@ -145,6 +150,7 @@ Paper research only.`,
           topN: a.top_n,
           perSectorTop: a.per_sector_top,
           sectorMax: a.sector_max,
+          aboveMaDays: a.above_ma_days,
           weighting: a.weighting,
           rebalance: a.rebalance,
           tranches: a.tranches,
@@ -195,7 +201,7 @@ Paper research only.`,
         }
         const t0 = Date.now();
         const res = runStrategy(input, recipe);
-        const ew = runStrategy(input, { ...recipe, signals: [], perSectorTop: undefined, sectorMax: undefined, weighting: "equal", tranches: 1, marketFilter: undefined, stopPct: null });
+        const ew = runStrategy(input, { ...recipe, signals: [], aboveMaDays: undefined, perSectorTop: undefined, sectorMax: undefined, weighting: "equal", tranches: 1, marketFilter: undefined, stopPct: null });
         const kospiNav = res.dates.map((d) => {
           const k = Object.keys(input.kospi).filter((x) => x <= d).sort().pop();
           return k ? input.kospi[k] : NaN;
