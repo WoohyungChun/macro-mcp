@@ -4,7 +4,7 @@ import { optionalFscKey, resolveDartKey, resolveEcosKey, resolveFredKey, resolve
 import { errorResult, mdTable, textResult } from "@/lib/http";
 import { buildInput, daySnap, shiftDays } from "@/lib/backtest/data";
 import { stats } from "@/lib/backtest/engine";
-import { monthEnds, runStrategy, signalNeeds, yearlyStats, type Recipe, type Signal, type StrategyResult } from "@/lib/backtest/strategy";
+import { countStrategy, monthEnds, runStrategy, signalNeeds, yearlyStats, type Recipe, type Signal, type StrategyResult } from "@/lib/backtest/strategy";
 import { resetStoreStats, storeFlush, storeForget, storeStats } from "@/lib/backtest/store";
 import { resetMacroStoreStats } from "@/lib/backtest/macrostore";
 
@@ -82,7 +82,7 @@ Paper research only.`,
         end: ymd,
         max_date: ymd.optional().describe("Refuse any end or universe date after this one"),
         universe_dates: z.array(ymd).min(1).max(8).optional(),
-        kospi_n: z.number().int().min(10).max(400).default(100),
+        kospi_n: z.number().int().min(0).max(400).default(100).describe("0 = no KOSPI names (KOSDAQ only)"),
         kosdaq_n: z.number().int().min(0).max(300).default(0),
         signals: z.array(signalArg).max(4).default([]),
         top_n: z.number().int().min(3).max(60).default(20),
@@ -96,12 +96,17 @@ Paper research only.`,
         stop_pct: z.number().min(0.02).max(0.5).nullable().default(null),
         cost_buy: z.number().min(0).max(0.01).default(0.001),
         cost_sell: z.number().min(0).max(0.01).default(0.002),
+        bad_delist_zero: z.boolean().default(false).describe("Write a delisted holding off at 0 instead of its last price, unless a tender offer or merger filing explains the exit; applied to the equal-weight universe too. Needs a recipe with quality or disclosure (filings)"),
+        count_only: z.boolean().default(false).describe("Pre-test check: only counts per rebalance (candidates left after the filters, names with a positive 90-day filing score, kinds of filing, names picked). No prices, returns or NAV are shown"),
         detail: z.enum(["summary", "full"]).default("summary"),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     async (a) => {
       try {
+        if (a.kospi_n + a.kosdaq_n < 10) return textResult("유니버스가 너무 작습니다. kospi_n과 kosdaq_n의 합을 10 이상으로 정해 주세요.");
+        if ((a.bad_delist_zero || a.count_only) && !a.signals.some((s) => s.name === "quality" || s.name === "disclosure"))
+          return textResult("bad_delist_zero와 count_only는 공시 자료가 필요합니다. signals에 quality나 disclosure가 있을 때만 쓸 수 있습니다.");
         if (a.start >= a.end) return textResult("start가 end보다 앞서야 합니다.");
         if (a.max_date && (a.end > a.max_date || (a.universe_dates ?? []).some((d) => d > a.max_date!)))
           return textResult(`요청 기간이 max_date(${a.max_date})를 넘습니다. 잠긴 기간은 계산하지 않습니다. end를 ${a.max_date} 이전으로 줄여 주세요.`);
@@ -147,7 +152,40 @@ Paper research only.`,
           stopPct: a.stop_pct,
           costBuy: a.cost_buy,
           costSell: a.cost_sell,
+          badDelistZero: a.bad_delist_zero,
         };
+        const es = report.eventStats;
+        const skipTxt = dart === "full" ? `공급계약 원문: ${es.contractChecked}건 읽음, 시간 제한으로 생략 ${es.contractSkipped}건${es.contractSkipped ? " (생략된 계약은 0점 처리됨. 같은 설정으로 다시 부르면 이어서 읽음)" : ""}` : "";
+        if (a.count_only) {
+          const rows = countStrategy(input, recipe);
+          await storeFlush(20000).catch(() => undefined);
+          const avg = (f: (x: (typeof rows)[number]) => number) => pct1(rows.reduce((q, x) => q + f(x), 0) / Math.max(1, rows.length));
+          const kinds: Record<string, number> = {};
+          for (const x of rows) for (const [k, v] of Object.entries(x.kinds)) kinds[k] = (kinds[k] ?? 0) + v;
+          const tot = Object.values(kinds).reduce((q, v) => q + v, 0);
+          const KIND: Record<string, string> = { buyback: "자사주 취득·소각", contract: "공급계약", holder: "5% 대량보유 증가" };
+          return textResult(
+            [
+              `## 사전 점검 (수만 셈, 수익률은 계산해 보여 주지 않음) ${a.start} ~ ${a.end}`,
+              describe(recipe),
+              `유니버스: ${report.universes.map((u) => `${u.date}(KOSPI ${u.kospi} + KOSDAQ ${u.kosdaq}, 지주사 제외 ${u.holdco})`).join(" · ")}`,
+              "",
+              mdTable(
+                ["결정일 수", "후보 평균", "후보 최소", "가점 회사 평균", "가점 회사 최소", `가점 회사 ${a.top_n}개 이상인 결정일`, `${a.top_n}개를 채운 결정일`, "뽑힌 종목 중 가점 회사 평균"],
+                [[String(rows.length), fmt(avg((x) => x.candidates)), String(Math.min(...rows.map((x) => x.candidates))), fmt(avg((x) => x.positive)), String(Math.min(...rows.map((x) => x.positive))), `${rows.filter((x) => x.positive >= a.top_n).length} (${pct1((100 * rows.filter((x) => x.positive >= a.top_n).length) / Math.max(1, rows.length))}%)`, String(rows.filter((x) => x.picks >= a.top_n).length), fmt(avg((x) => x.positivePicks))]]
+              ),
+              "",
+              "### 가점의 종류 (회사·결정일마다 한 번씩 셈)",
+              mdTable(["종류", "건수", "비율 %"], Object.entries(kinds).sort((x, y) => y[1] - x[1]).map(([k, v]) => [KIND[k] ?? k, String(v), fmt(pct1((100 * v) / Math.max(1, tot)))])),
+              "",
+              "### 결정일별",
+              "```csv\ndate,candidates,positive,picks,positive_picks,buyback,contract,holder\n" + rows.map((x) => [x.date, x.candidates, x.positive, x.picks, x.positivePicks, x.kinds.buyback ?? 0, x.kinds.contract ?? 0, x.kinds.holder ?? 0].join(",")).join("\n") + "\n```",
+              "",
+              skipTxt,
+              "모의 백테스트이며 투자 조언이 아닙니다.",
+            ].join("\n")
+          );
+        }
         const t0 = Date.now();
         const res = runStrategy(input, recipe);
         const ew = runStrategy(input, { ...recipe, signals: [], perSectorTop: undefined, sectorMax: undefined, weighting: "equal", tranches: 1, marketFilter: undefined, stopPct: null });
@@ -210,7 +248,9 @@ Paper research only.`,
         const uniTxt = report.universes.map((u) => `${u.date}(KOSPI ${u.kospi}${u.kosdaq ? ` + KOSDAQ ${u.kosdaq}` : ""}, 지주사 제외 ${u.holdco})`).join(" · ");
         const notes = [
           ...res.warnings,
-          res.delisted.length ? `시세가 끊겨 마지막 가격으로 정리: ${[...new Set(res.delisted)].slice(0, 8).join(", ")}` : "",
+          res.delisted.length ? `시세가 끊겨 ${a.bad_delist_zero ? "정리(부실·이유 불명은 0원, 나머지는 마지막 가격)" : "마지막 가격으로 정리"} ${res.delisted.length}건: ${[...new Set(res.delisted)].slice(0, 12).join(", ")}` : "",
+          a.bad_delist_zero ? `유니버스 동일가중에도 같은 규칙 적용 (정리 ${ew.delisted.length}건, 그중 부실·이유 불명 ${ew.delisted.filter((x) => x.endsWith("이유 불명")).length}건)` : "",
+          skipTxt,
           res.stops ? `손절 매도 ${res.stops}건` : "",
           dart === "none" ? "업종·재무·공시 자료는 쓰지 않았습니다 (레시피에 필요 없음)." : dart === "sector" ? "DART에서는 업종 코드만 썼습니다." : "",
         ].filter(Boolean);

@@ -29,6 +29,16 @@ export interface Recipe {
   stopPct: number | null; // per-name stop below the average cost, null = none
   costBuy: number;
   costSell: number;
+  badDelistZero?: boolean; // a delisted holding is written off (price 0) unless a tender offer or merger filing explains it
+}
+
+export interface CountRow {
+  date: string; // decision date (close used)
+  candidates: number; // names left after every filter, ranked
+  positive: number; // of those, names with a 90-day filing score above 0
+  picks: number;
+  positivePicks: number;
+  kinds: Record<string, number>; // positive names by the filing kind that gave the points (a name can count under several)
 }
 
 export interface RebalanceLog {
@@ -71,7 +81,15 @@ function periodKey(d: string, f: Recipe["rebalance"]): string {
   return monday.toISOString().slice(0, 10);
 }
 
-export function runStrategy(input: EngineInput, recipe: Recipe, capital = 1e8): StrategyResult {
+// Counts only: how many names pass the filters and have a positive filing score at each rebalance decision.
+// No prices or returns come out, so it can be read before a strategy is tested.
+export function countStrategy(input: EngineInput, recipe: Recipe): CountRow[] {
+  const rows: CountRow[] = [];
+  runStrategy(input, recipe, 1e8, rows);
+  return rows;
+}
+
+export function runStrategy(input: EngineInput, recipe: Recipe, capital = 1e8, countInto?: CountRow[]): StrategyResult {
   const { dates, px, stocks } = input;
   const po = input.po ?? {};
   const startIdx = dates.indexOf(input.start);
@@ -101,7 +119,7 @@ export function runStrategy(input: EngineInput, recipe: Recipe, capital = 1e8): 
   for (const e of input.events) (evBy.get(e.code) ?? evBy.set(e.code, []).get(e.code)!).push(e);
   for (const l of evBy.values()) l.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
   const hasEvents = input.events.length > 0;
-  function eventScore(code: string, dec: string): number {
+  function eventScore(code: string, dec: string, kinds?: Set<string>): number {
     const by: Record<string, number[]> = {};
     for (const e of evBy.get(code) ?? []) {
       if (e.kind !== "score" || e.pts === undefined) continue;
@@ -111,12 +129,15 @@ export function runStrategy(input: EngineInput, recipe: Recipe, capital = 1e8): 
     }
     let score = 0;
     for (const [k, v] of Object.entries(by)) {
-      if (k === "buyback") score += Math.min(v.reduce((a, b) => a + b, 0), 10);
-      else if (k === "contract") score += Math.max(...v);
+      let add: number;
+      if (k === "buyback") add = Math.min(v.reduce((a, b) => a + b, 0), 10);
+      else if (k === "contract") add = Math.max(...v);
       else if (k === "holder") {
         const net = v.reduce((a, b) => a + b, 0);
-        score += net > 0 ? 5 : net < 0 ? -5 : 0;
-      } else score += Math.min(...v);
+        add = net > 0 ? 5 : net < 0 ? -5 : 0;
+      } else add = Math.min(...v);
+      if (add > 0) kinds?.add(k);
+      score += add;
     }
     return score;
   }
@@ -128,6 +149,20 @@ export function runStrategy(input: EngineInput, recipe: Recipe, capital = 1e8): 
       else if (e.kind === "release" && hit && hit.key === e.key && e.date >= hit.date) hit = null;
     }
     return !!hit;
+  }
+
+  // Why a name left the market: a tender offer or merger filing in the two years before its last price, with no audit,
+  // insolvency or administrative-issue filing in the last year, is a normal exit; everything else counts as a failure.
+  function badDelisting(code: string): boolean {
+    const end = dates[lastIdx[code]];
+    let normal = false;
+    for (const e of evBy.get(code) ?? []) {
+      const ago = dayDiff(end, e.date);
+      if (ago < -120) continue; // filings long after the last price
+      if (ago <= 365 && ["audit", "insolvency", "admin"].includes(e.key) && e.kind === "block") return true;
+      if (ago <= 730 && (e.key === "deal" || e.key === "restructure")) normal = true;
+    }
+    return !normal;
   }
 
   const qCache = new Map<string, ReturnType<typeof scoreQuality>>();
@@ -232,6 +267,17 @@ export function runStrategy(input: EngineInput, recipe: Recipe, capital = 1e8): 
       perSec[s] = (perSec[s] ?? 0) + 1;
       picks.push(r.code);
     }
+    if (countInto) {
+      const kinds: Record<string, number> = {};
+      const pos = new Set<string>();
+      for (const x of ranked) {
+        const k = new Set<string>();
+        if (eventScore(x.code, dec, k) <= 0) continue;
+        pos.add(x.code);
+        for (const y of k) kinds[y] = (kinds[y] ?? 0) + 1;
+      }
+      countInto.push({ date: dec, candidates: ranked.length, positive: pos.size, picks: picks.length, positivePicks: picks.filter((c) => pos.has(c)).length, kinds });
+    }
     let w: number[];
     if (recipe.weighting === "invvol" && picks.length) {
       const iv = picks.map((c) => {
@@ -320,9 +366,10 @@ export function runStrategy(input: EngineInput, recipe: Recipe, capital = 1e8): 
     for (const sl of sleeves)
       for (const c of Object.keys(sl.sh))
         if (lastIdx[c] < j) {
-          const p = px[c][lastIdx[c]] as number;
-          sell(sl, c, sl.sh[c], p);
-          delisted.push(`${name(c)} ${dates[lastIdx[c]]}`);
+          const last = px[c][lastIdx[c]] as number;
+          const bad = badDelisting(c);
+          sell(sl, c, sl.sh[c], recipe.badDelistZero && bad ? 0 : last);
+          delisted.push(`${name(c)} ${dates[lastIdx[c]]} ${hasEvents ? (bad ? "부실·이유 불명" : "공개매수·합병") : "공시 자료 없음"}`);
         }
     // 3) rebalance at today's open, decided on yesterday's close
     const due = rebFor.get(j);
