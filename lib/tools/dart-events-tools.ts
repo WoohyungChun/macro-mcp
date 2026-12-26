@@ -23,7 +23,7 @@ export function registerDartEventTools(server: McpServer) {
         "SCORE (90 days): rights issue/CB/BW/EB/capital reduction -15, embezzlement -15, business suspension -10, self tender offer +5, largest-shareholder change -10, unfaithful-disclosure designation -10,",
         "lawsuit -5, treasury-share sale -5, merger/split -5, buyback/cancellation +5 (max +10), 5% holding report in the general form ±5",
         "by the change in stake (from DART's major-holding data), supply contract +5 at ≥10% of revenue / +10 at ≥30% (read from the filing), contract cancelled -10;",
-        "REF: share exchange/transfer, filings about customers or affiliates, overseas listings, preliminary earnings, insider trades, investment caution, everything else.",
+        "REF: share exchange/transfer, filings about customers, affiliates or invested companies, a move from KOSDAQ to KOSPI (the reason is read from the filing), warrant expiry, overseas listings, preliminary earnings, insider trades, investment caution, everything else.",
         "Give codes (6-digit stock codes) to keep only your universe or holdings. Needs dart_key in the connector URL.",
       ].join(" "),
       inputSchema: {
