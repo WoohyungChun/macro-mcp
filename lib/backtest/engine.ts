@@ -98,6 +98,7 @@ export interface EngineOptions {
   decideAt?: string; // live mode: score and pick on the last trading day for a decision dated decideAt (no simulation)
   skip?: string[]; // live mode: codes left out (cooldown)
   halfExposure?: boolean; // live mode: NAV rule fired since the last rebalance
+  sectorShuffle?: number; // test only: seed of a fixed random relabeling of the sectors. Each sector gets the momentum score of another sector, so the size, number and month-to-month persistence of the points stay but the link to the sector's own momentum is cut
   trendFlat?: number; // test only: every name gets this trend score, so the 60-day drawdown no longer affects ranking or the 45-point cut
   earnQ?: { concShare?: number; concPts?: number; decelPts?: number; medGrowth?: boolean }; // earnings quality: one quarter over concShare of the last 4 quarters' operating profit → -concPts; latest quarter below both the previous quarter and the same quarter a year earlier → -decelPts; growth = median of the last 4 quarters' year-on-year growth
 }
@@ -479,6 +480,32 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
 
   // ---- sector signals, built from the universe's own prices (cap-weighted by market cap on the universe date)
   const secCache = new Map<number, { score: Record<string, number>; nameCap: Record<string, number>; secCap: Record<string, number>; top: string[]; bottom: string[]; down: string[] }>();
+  let relabel: Record<string, string> | null = null;
+  function shuffledSectors(): Record<string, string> {
+    if (relabel) return relabel;
+    // Every sector that has 3+ stocks in some universe can score; permute those among themselves (mulberry32 + Fisher-Yates).
+    const can = new Set<string>();
+    for (const u of input.universes) {
+      const n: Record<string, number> = {};
+      for (const c of u.codes) if (u.caps?.[c]) n[stocks[c]?.sector ?? "?"] = (n[stocks[c]?.sector ?? "?"] ?? 0) + 1;
+      for (const [k, v] of Object.entries(n)) if (k !== "?" && v >= 3) can.add(k);
+    }
+    const from = [...can].sort();
+    const to = [...from];
+    let a = Math.imul(opts.sectorShuffle ?? 0, 0x9e3779b1) >>> 0;
+    const rnd = () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    for (let i = to.length - 1; i > 0; i--) {
+      const k = Math.floor(rnd() * (i + 1));
+      [to[i], to[k]] = [to[k], to[i]];
+    }
+    relabel = Object.fromEntries(from.map((x, i) => [x, to[i]]));
+    return relabel;
+  }
   function sectorInfo(j: number, dec: string) {
     let hit = secCache.get(j);
     if (hit) return hit;
@@ -530,7 +557,8 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
     const score: Record<string, number> = {};
     for (const sec of Object.keys(members)) {
       let v = 0;
-      if (opts.sector?.mom) v += top.includes(sec) ? mp : bottom.includes(sec) ? -mp : 0;
+      const as = opts.sectorShuffle === undefined ? sec : shuffledSectors()[sec] ?? "";
+      if (opts.sector?.mom) v += top.includes(as) ? mp : bottom.includes(as) ? -mp : 0;
       if (opts.sector?.trend && down.includes(sec)) v -= 10;
       score[sec] = v;
     }
