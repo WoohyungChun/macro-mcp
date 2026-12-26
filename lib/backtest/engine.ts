@@ -56,9 +56,29 @@ export interface PrelimInput {
 
 export interface MacroWeek {
   weekEnd: string; // YYYY-MM-DD
-  dgs10: number;
+  dgs10: number; // NaN = the source has no value for that week
   hy: number;
   t10y2y: number;
+}
+
+// The three US signals known from `past` (weeks in date order, all published by the decision date). Each is judged on its
+// own series, so a missing one (FRED serves the HY spread for about 3 years only) does not switch the others off.
+// A series is read at its latest week with a value, at most two weeks behind the newest week.
+export function usSignals(past: MacroWeek[]): string[] {
+  const n = past.length;
+  if (n < 5) return [];
+  const at = (k: "dgs10" | "hy" | "t10y2y") => {
+    for (let i = n - 1; i >= n - 3; i--) if (Number.isFinite(past[i][k])) return { cur: past[i][k], prev: i >= 4 ? past[i - 4][k] : NaN };
+    return { cur: NaN, prev: NaN };
+  };
+  const y = at("dgs10");
+  const h = at("hy");
+  const c = at("t10y2y");
+  const sig: string[] = []; // comparisons with NaN are false: no value, no signal
+  if (y.cur - y.prev >= 0.2) sig.push("美10Y 급등");
+  if (h.cur >= 4.0 || h.cur - h.prev >= 0.3) sig.push("HY 스프레드");
+  if (c.cur < 0) sig.push("장단기 역전");
+  return sig;
 }
 
 export interface EngineInput {
@@ -439,14 +459,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
     const decIso = `${dec.slice(0, 4)}-${dec.slice(4, 6)}-${dec.slice(6, 8)}`;
     const lagIso = (() => { const t = toDate(dec); t.setUTCDate(t.getUTCDate() - 4); return t.toISOString().slice(0, 10); })();
     const past = input.macro.filter((m) => m.weekEnd <= lagIso); // a week ending Friday is published the next Monday (US), so it is known from Tuesday morning in Korea
-    const sig: string[] = [];
-    if (past.length >= 5) {
-      const cur = past[past.length - 1];
-      const prev = past[past.length - 5];
-      if (cur.dgs10 - prev.dgs10 >= 0.2) sig.push("美10Y 급등");
-      if (cur.hy >= 4.0 || cur.hy - prev.hy >= 0.3) sig.push("HY 스프레드");
-      if (cur.t10y2y < 0) sig.push("장단기 역전");
-    }
+    const sig = usSignals(past);
     if (input.hikes.some((h) => h < dec && dayDiff(dec, h) <= 92)) sig.push("기준금리 인상");
     const kk = kd.filter((d) => d <= dates[j]).slice(-60);
     if (kk.length) {

@@ -451,14 +451,14 @@ export interface BuildOptions {
   dart?: "full" | "sector" | "none"; // DART data to load: everything (default), industry codes only, or nothing
 }
 // Weeks in the backtest period whose US signals (10Y jump, HY spread, 2s10s inversion) could be judged.
-// FRED publishes the ICE BofA HY spread for about the last 3 years only, so older weeks are dropped from
-// the macro series and those three signals stay off there (base-rate hike and KOSPI -20% still work).
+// FRED publishes the ICE BofA HY spread for about the last 3 years only, so older weeks have no HY value:
+// that one signal stays off there, the others (10-year, curve, base-rate hike, KOSPI -20%) are judged on their own data.
 export interface MacroCoverage {
   weeks: number; // weekly observations of DGS10 inside start..end
-  used: number; // of those, weeks with all three US series (kept in the macro input)
-  firstUsed: string | null; // first kept week inside start..end
+  used: number; // of those, weeks with all three US series
+  firstUsed: string | null; // first week with all three inside start..end
   hyFrom: string | null; // first HY spread value FRED returned for the request
-  missing: string[]; // series that had no value for some weeks inside start..end
+  missing: { name: string; weeks: number }[]; // US signals with no value for some weeks inside start..end
 }
 export interface BuildReport {
   timings: Record<string, number>;
@@ -666,14 +666,11 @@ async function buildInputInner(keys: { krx: string; dart: string; ecos: string; 
     const mapF = (a: { date: string; value: string }[]) => new Map(a.map((x) => [x.date, Number(x.value)]));
     const H = mapF(hy);
     const C = mapF(curve);
-    const macro: MacroWeek[] = dgs
-      .filter((x) => H.has(x.date) && C.has(x.date))
-      .map((x) => ({ weekEnd: x.date, dgs10: Number(x.value), hy: H.get(x.date)!, t10y2y: C.get(x.date)! }));
+    const macro: MacroWeek[] = dgs.map((x) => ({ weekEnd: x.date, dgs10: Number(x.value), hy: H.get(x.date) ?? NaN, t10y2y: C.get(x.date) ?? NaN }));
     const inPeriod = dgs.filter((x) => x.date >= iso(o.start) && x.date <= fe);
     const usedIn = inPeriod.filter((x) => H.has(x.date) && C.has(x.date));
-    const missing: string[] = [];
-    if (inPeriod.some((x) => !H.has(x.date))) missing.push("하이일드 스프레드(BAMLH0A0HYM2)");
-    if (inPeriod.some((x) => !C.has(x.date))) missing.push("장단기 금리차(T10Y2Y)");
+    const lack = (name: string, m: Map<string, number>) => ({ name, weeks: inPeriod.filter((x) => !m.has(x.date)).length });
+    const missing = [lack("하이일드 스프레드", H), lack("장단기 역전", C)].filter((x) => x.weeks > 0);
     const macroCoverage: MacroCoverage = {
       weeks: inPeriod.length,
       used: usedIn.length,
@@ -794,6 +791,6 @@ async function buildInputInner(keys: { krx: string; dart: string; ecos: string; 
 // One line for tool output when some weeks of the period ran without the US macro signals.
 export function macroCoverageNote(c: MacroCoverage): string | null {
   if (!c.weeks || c.used === c.weeks) return null;
-  const off = c.weeks - c.used;
-  return `⚠️ 매크로 자료 누락: 기간 내 ${c.weeks}주 중 ${off}주는 ${c.missing.join("·") || "미국 매크로 자료"}가 없어 미국 신호 3개(10년물 급등·하이일드·장단기 역전)를 판단하지 못했습니다${c.firstUsed ? ` (전부 갖춰진 첫 주 ${c.firstUsed})` : " (기간 전체)"}. 그 주에는 기준금리 인상·KOSPI -20% 신호만 작동했으므로 주식 비중이 실제 규칙보다 높게 잡혔을 수 있습니다.${c.hyFrom ? ` FRED가 준 하이일드 스프레드는 ${c.hyFrom}부터입니다(약 3년치만 공개).` : ""}`;
+  const what = c.missing.map((x) => `${x.name} 신호는 ${c.weeks}주 중 ${x.weeks}주`).join(", ");
+  return `⚠️ 매크로 자료 누락: ${what}에 자료가 없어 판단하지 못했습니다${c.firstUsed ? ` (전부 갖춰진 첫 주 ${c.firstUsed})` : " (기간 전체)"}. 나머지 신호는 그 주에도 판단했습니다. 빠진 신호만큼 주식 비중이 실제 규칙보다 높게 잡혔을 수 있습니다.${c.hyFrom ? ` FRED가 준 하이일드 스프레드는 ${c.hyFrom}부터입니다(약 3년치만 공개).` : ""}`;
 }

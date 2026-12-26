@@ -737,7 +737,7 @@ export function registerBacktestTools(server: McpServer) {
           `- 공시: 조회 ${es.listed}건 중 반영 ${es.kept}건 (${Object.entries(es.byKey).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(", ")}) · 5% 보고 확인 ${es.holderChecked}건(DART API에 없어 원문으로 읽음 ${es.holderDocs ?? 0}건, 읽지 못함 ${es.holderDocUnread ?? 0}건) · 공급계약 원문 확인 ${es.contractChecked}건(비율 미확인 ${es.contractUnknown}, 시간 제한으로 생략 ${es.contractSkipped}) · 상장폐지 관련 원문 확인 ${es.delistRead ?? 0}건(이전상장이라 제외하지 않음 ${es.delistMoves ?? 0}, 사유 미확인 ${es.delistUnread ?? 0})`
         );
         out.push(`- 반영 공시 ${report.filings}건 · 기준금리 인상일 ${report.hikes.join(", ") || "없음"}`);
-        out.push(`- 매크로 자료: 기간 내 ${report.macroCoverage.weeks}주 중 미국 신호 3개를 판단한 주 ${report.macroCoverage.used}주${report.macroCoverage.hyFrom ? ` · 하이일드 스프레드 ${report.macroCoverage.hyFrom}부터` : ""}`);
+        out.push(`- 매크로 자료: 기간 내 ${report.macroCoverage.weeks}주 중 미국 신호 3개를 모두 판단한 주 ${report.macroCoverage.used}주${report.macroCoverage.hyFrom ? ` · 하이일드 스프레드 ${report.macroCoverage.hyFrom}부터` : ""}`);
         if (report.corporateActions.length)
           out.push(`- 주가 조정(분할·무상증자 등) ${report.corporateActions.length}건: ${report.corporateActions.slice(0, 25).map((c) => `${c.name} ${c.date} ×${c.ratio}`).join(", ")}`);
         out.push(`- 소요 시간(초): ${Object.entries(report.timings).map(([k, v]) => `${k} ${v}`).join(", ")}`);
