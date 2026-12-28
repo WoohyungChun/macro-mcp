@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { optionalFscKey, resolveKrxKey } from "@/lib/context";
 import { FSC_FIRST_DATE, fscDay } from "@/lib/backtest/fsc";
+import { krxOldDay } from "@/lib/backtest/data";
 import type { DaySnap } from "@/lib/backtest/marcap";
 import { storeFlush } from "@/lib/backtest/store";
 import { errorResult, mdTable, textResult } from "@/lib/http";
@@ -180,13 +181,18 @@ function weekdaysBetween(start: string, end: string): string[] {
 // The tools below read those days first and ask KRX only for days the store cannot give
 // (recent days not yet published there, or when no fsc_key is set).
 const ageDays = (d: string) => (Date.now() - Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8))) / 86400000;
-type DayFrom = { from: "fsc"; snap: DaySnap } | { from: "krx"; rows: KrxRow[] } | { from: "holiday" };
+type DayFrom = { from: "fsc" | "krxold"; snap: DaySnap } | { from: "krx"; rows: KrxRow[] } | { from: "holiday" };
 async function priceDay(krxKey: string, fscKey: string | undefined, market: KrxMarket, date: string, source: "auto" | "krx"): Promise<DayFrom> {
   if (source === "auto" && fscKey && date >= FSC_FIRST_DATE) {
     const f = await fscDay(fscKey, date);
     if (f !== "empty") return { from: "fsc", snap: f[market] };
     // Empty: a holiday, unless the day is so recent that 공공데이터포털 has not published it yet.
     if (ageDays(date) > 6) return { from: "holiday" };
+  }
+  // Before 2020-01-02: KRX, kept in the server's store after the first request.
+  if (source === "auto" && date < FSC_FIRST_DATE) {
+    const s = (await krxOldDay(krxKey, date))[market];
+    return s.code.length ? { from: "krxold", snap: s } : { from: "holiday" };
   }
   const rows = await krxDaily(krxKey, market, date);
   return rows.length ? { from: "krx", rows } : { from: "holiday" };
@@ -210,6 +216,7 @@ export function registerKrxTools(server: McpServer) {
 (one row per trading day, one column per stock code). Meant for backtests and custom analysis.
 Past days come from the server's store of 공공데이터포털 daily prices (the same data fund_backtest uses) when
 fsc_key is set, so repeated requests cost no calls to KRX; days not stored yet are fetched once and stored.
+Days before 2020-01-02 come from KRX and are stored the same way.
 Recent days that 공공데이터포털 has not published yet (it publishes the next business day after 1 PM) come from KRX.
 Holidays (no data) are skipped; a blank cell means the stock had no trade or was not listed that day.
 Args:
@@ -240,7 +247,7 @@ Args:
           return textResult(`요청이 max_date(${max_date})를 넘습니다 (end ${end}). 잠긴 기간의 시세는 주지 않습니다. end를 ${max_date} 이전으로 줄여 주세요.`);
         }
         const dates = weekdaysBetween(start, end);
-        const stored = source === "auto" && !!fscKey;
+        const stored = source === "auto" && (!!fscKey || end < FSC_FIRST_DATE);
         const limit = stored ? 260 : 80;
         if (dates.length > limit) {
           return textResult(`요청 기간이 평일 ${dates.length}일입니다. 한 번에 ${limit}일 이내로 나눠서 요청해 주세요.`);
@@ -251,13 +258,15 @@ Args:
         let tradingDays = 0;
         let fromFsc = 0;
         let fromKrx = 0;
+        let fromOld = 0;
         const missing = new Set(codes);
         for (const { d, day } of perDay) {
           if (day.from === "holiday") continue;
           tradingDays++;
           let cells: string[];
-          if (day.from === "fsc") {
-            fromFsc++;
+          if (day.from !== "krx") {
+            if (day.from === "fsc") fromFsc++;
+            else fromOld++;
             const s = day.snap;
             const idx = new Map(s.code.map((c, i) => [c, i]));
             const arr = field === "mktcap" ? s.cap : field === "open" ? s.open : s.close;
@@ -284,11 +293,12 @@ Args:
         const note = missing.size ? `\n\n${market}에서 찾지 못한 코드: ${[...missing].join(", ")}` : "";
         const src = [
           fromFsc ? `공공데이터포털 금융위원회_주식시세정보 ${fromFsc}일 (서버 저장분 우선)` : "",
+          fromOld ? `한국거래소 KRX Open API ${fromOld}일 (2020년 이전, 서버 저장분 우선)` : "",
           fromKrx ? `한국거래소 KRX Open API ${fromKrx}일` : "",
         ]
           .filter(Boolean)
           .join(" · ");
-        const hint = !fscKey && source === "auto" ? "\n커넥터 URL에 fsc_key가 없어 KRX에서만 받았습니다. fsc_key를 넣으면 저장분을 씁니다." : "";
+        const hint = !fscKey && source === "auto" && fromKrx ? "\n커넥터 URL에 fsc_key가 없어 KRX에서만 받았습니다. fsc_key를 넣으면 저장분을 씁니다." : "";
         return textResult(
           `## ${market} 일별 ${field === "mktcap" ? "시가총액" : field === "open" ? "시가" : "종가"} (${start}~${end}, 거래일 ${tradingDays}일)\n\n\`\`\`csv\n${lines.join("\n")}\n\`\`\`${note}\n\n출처: ${src || "-"}${hint}`
         );
