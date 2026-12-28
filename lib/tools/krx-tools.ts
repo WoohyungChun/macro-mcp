@@ -424,7 +424,7 @@ Args:
   - market: KOSPI or KOSDAQ
   - sort: up | down | value | mktcap
   - date (optional, YYYYMMDD): defaults to the latest published trading day
-  - limit (default 20)
+  - limit (default 20, up to 400)
   - source (optional): auto (default) ranks a past day (older than about a week) by market cap or change from the
     server's stored 공공데이터포털 prices when fsc_key is set (no traded value there; sort=value always uses KRX); krx = KRX only
   - max_date (optional): refuse a date after this one (for locked holdout periods)`,
@@ -432,7 +432,7 @@ Args:
         market: marketArg,
         sort: z.enum(["up", "down", "value", "mktcap"]).default("value"),
         date: z.string().regex(/^\d{8}$/).optional(),
-        limit: z.number().int().min(5).max(50).default(20),
+        limit: z.number().int().min(5).max(400).default(20),
         source: sourceArg,
         max_date: maxDateArg,
         api_key: keyArg,
