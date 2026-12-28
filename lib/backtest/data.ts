@@ -31,18 +31,30 @@ const isWeekend = (d: string) => {
   const w = new Date(Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8))).getUTCDay();
   return w === 0 || w === 6;
 };
+// KRX answers 401/403 not only for a wrong key but also for a minute or so after a burst of requests (seen 2026-12-28:
+// about 150 requests in under a minute). A refusal is therefore waited out before it is taken for a key problem.
+const REFUSED_WAIT_MS = [5000, 20000, 40000];
 async function krxDay(key: string, market: Market, date: string, emptyRetries = 1): Promise<DaySnap> {
   const ck = `${market}:${date}`;
   const hit = snapCache.get(ck);
   if (hit) return hit;
   let lastErr = "";
+  let refused = 0;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
       const res = await fetch(`${KRX_HOSTS[attempt % 2]}${KRX_PATH[market]}?basDd=${date}`, {
         headers: { AUTH_KEY: key },
         signal: AbortSignal.timeout(25000),
       });
-      if (res.status === 401 || res.status === 403) throw new Error("KRX 인증 실패: krx_key를 확인하세요.");
+      if (res.status === 401 || res.status === 403) {
+        if (refused < REFUSED_WAIT_MS.length) {
+          await new Promise((r) => setTimeout(r, REFUSED_WAIT_MS[refused++]));
+          attempt--; // does not use up a normal attempt
+          continue;
+        }
+        await storeFlush(8000).catch(() => undefined); // keep the days already received
+        throw new Error("KRX 인증 실패 또는 일시 차단: 짧은 시간에 많이 부르면 KRX가 1분쯤 막습니다. 받은 날은 저장했으니 잠시 뒤 같은 요청을 다시 보내세요. 계속 실패하면 krx_key를 확인하세요.");
+      }
       if (res.status === 429 || res.status >= 500) {
         lastErr = `KRX HTTP ${res.status}`;
         await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
@@ -92,15 +104,24 @@ async function krxDay(key: string, market: Market, date: string, emptyRetries = 
 }
 
 // ---------- days before 공공데이터포털 starts (2020-01-02): KRX, both markets, kept in the store
-// Weekdays on which the exchange was closed, 2018-12-03 – 2020-01-01 (weekdays with no KOSPI index in ECOS 802Y001).
+// Weekdays on which the exchange was closed, 2016-09-01 – 2020-01-01 (weekdays with no KOSPI index in ECOS 802Y001).
 // KRX answers a holiday and an overloaded request alike with an empty list, so only these days are taken as closed
 // without asking; an empty answer for any other day is returned but never stored.
 const CLOSED = new Set(
-  "20181225 20181231 20190101 20190204 20190205 20190206 20190301 20190501 20190506 20190606 20190815 20190912 20190913 20191003 20191009 20191225 20191231 20200101".split(" ")
+  "20160914 20160915 20160916 20161003 20161230 20170127 20170130 20170301 20170501 20170503 20170505 20170509 20170606 20170815 20171002 20171003 20171004 20171005 20171006 20171009 20171225 20171229 20180101 20180215 20180216 20180301 20180501 20180507 20180522 20180606 20180613 20180815 20180924 20180925 20180926 20181003 20181009 20181225 20181231 20190101 20190204 20190205 20190206 20190301 20190501 20190506 20190606 20190815 20190912 20190913 20191003 20191009 20191225 20191231 20200101".split(" ")
 );
 type BothMarkets = Record<Market, DaySnap>;
 const oldCache = new Map<string, BothMarkets>();
 const oldInflight = new Map<string, Promise<BothMarkets>>();
+// New old days are asked for one at a time (two requests, one per market) with a gap, to stay under the burst limit.
+const OLD_GAP_MS = 700;
+let oldSlot = 0;
+async function paceOld() {
+  const now = Date.now();
+  const at = Math.max(now, oldSlot);
+  oldSlot = at + OLD_GAP_MS;
+  if (at > now) await new Promise((r) => setTimeout(r, at - now));
+}
 export function krxOldDay(key: string, date: string, emptyRetries = 1): Promise<BothMarkets> {
   if (CLOSED.has(date) || isWeekend(date)) return Promise.resolve({ KOSPI: EMPTY, KOSDAQ: EMPTY });
   const hit = oldCache.get(date);
@@ -113,6 +134,7 @@ export function krxOldDay(key: string, date: string, emptyRetries = 1): Promise<
     let day: BothMarkets;
     if (stored) day = { KOSPI: unpack(stored.K), KOSDAQ: unpack(stored.Q) };
     else {
+      await paceOld();
       const ask = (m: Market, r: number) => krxDay(key, m, date, r);
       const [k, q] = await Promise.all([ask("KOSPI", emptyRetries), ask("KOSDAQ", emptyRetries)]);
       // One market filled and the other empty is a KRX hiccup, not a holiday: ask again.
