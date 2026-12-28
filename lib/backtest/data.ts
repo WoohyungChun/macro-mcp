@@ -14,7 +14,7 @@ import { storeFlush, storeGet, storeSet } from "./store";
 import { corpEvents, type EventStats } from "./events";
 
 import { marcapDay, marcapLastError, type DaySnap, type Market } from "./marcap";
-import { FSC_FIRST_DATE, fscDay } from "./fsc";
+import { FSC_FIRST_DATE, fscDay, pack, unpack, type Packed } from "./fsc";
 import { isReopening } from "./reopen";
 const KRX_HOSTS = ["https://data-dbg.krx.co.kr/svc/apis", "http://data-dbg.krx.co.kr/svc/apis"];
 const KRX_PATH: Record<Market, string> = { KOSPI: "/sto/stk_bydd_trd", KOSDAQ: "/sto/ksq_bydd_trd" };
@@ -91,8 +91,45 @@ async function krxDay(key: string, market: Market, date: string, emptyRetries = 
   throw new Error(`${lastErr} (${market} ${date})`);
 }
 
+// ---------- days before 공공데이터포털 starts (2020-01-02): KRX, both markets, kept in the store
+// Weekdays on which the exchange was closed, 2018-12-03 – 2020-01-01 (weekdays with no KOSPI index in ECOS 802Y001).
+// KRX answers a holiday and an overloaded request alike with an empty list, so only these days are taken as closed
+// without asking; an empty answer for any other day is returned but never stored.
+const CLOSED = new Set(
+  "20181225 20181231 20190101 20190204 20190205 20190206 20190301 20190501 20190506 20190606 20190815 20190912 20190913 20191003 20191009 20191225 20191231 20200101".split(" ")
+);
+type BothMarkets = Record<Market, DaySnap>;
+const oldCache = new Map<string, BothMarkets>();
+const oldInflight = new Map<string, Promise<BothMarkets>>();
+export function krxOldDay(key: string, date: string, emptyRetries = 1): Promise<BothMarkets> {
+  if (CLOSED.has(date) || isWeekend(date)) return Promise.resolve({ KOSPI: EMPTY, KOSDAQ: EMPTY });
+  const hit = oldCache.get(date);
+  if (hit) return Promise.resolve(hit);
+  const busy = oldInflight.get(date);
+  if (busy) return busy;
+  const p = (async () => {
+    const bucket = `krx1/${date.slice(0, 6)}`;
+    const stored = await storeGet<{ K: Packed; Q: Packed }>(bucket, date);
+    let day: BothMarkets;
+    if (stored) day = { KOSPI: unpack(stored.K), KOSDAQ: unpack(stored.Q) };
+    else {
+      const ask = (m: Market, r: number) => krxDay(key, m, date, r);
+      const [k, q] = await Promise.all([ask("KOSPI", emptyRetries), ask("KOSDAQ", emptyRetries)]);
+      // One market filled and the other empty is a KRX hiccup, not a holiday: ask again.
+      day = { KOSPI: !k.code.length && q.code.length ? await ask("KOSPI", 3) : k, KOSDAQ: !q.code.length && k.code.length ? await ask("KOSDAQ", 3) : q };
+      if (!day.KOSPI.code.length || !day.KOSDAQ.code.length) return day;
+      void storeSet(bucket, date, { K: pack(day.KOSPI), Q: pack(day.KOSDAQ) });
+    }
+    oldCache.set(date, day);
+    if (oldCache.size > 450) oldCache.delete(oldCache.keys().next().value as string);
+    return day;
+  })().finally(() => oldInflight.delete(date));
+  oldInflight.set(date, p);
+  return p;
+}
+
 // ---------- price source
-//   auto   : 공공데이터포털 (fsc_key) for 2020-01-02 onward, KRX for recent days it has not published yet
+//   auto   : 공공데이터포털 (fsc_key) for 2020-01-02 onward, KRX for earlier days (stored) and for recent days it has not published yet
 //            and for everything when no fsc_key is given
 //   fsc    : 공공데이터포털 only;  krx : KRX only;  marcap : the marcap GitHub dataset (no longer online)
 export type PriceSource = "auto" | "fsc" | "krx" | "marcap";
@@ -110,6 +147,11 @@ export async function daySnap(keys: { krx: string; fsc?: string }, market: Marke
       srcCount.holiday++;
       return EMPTY;
     }
+  } else if (src === "auto" && date < FSC_FIRST_DATE) {
+    const s = (await krxOldDay(keys.krx, date, emptyRetries))[market];
+    if (s.code.length) srcCount.krx++;
+    else srcCount.holiday++;
+    return s;
   } else if (src === "fsc") {
     throw new Error(keys.fsc ? `공공데이터포털 시세는 ${FSC_FIRST_DATE}부터 있습니다.` : "price_source=fsc에는 커넥터 URL의 fsc_key가 필요합니다.");
   }
@@ -540,9 +582,9 @@ async function buildInputInner(keys: { krx: string; dart: string; ecos: string; 
   lap("universe", t0);
 
   // 2)-4) prices, DART and macro are independent, so they run at the same time
-  // ~135 trading days back: 6-month sector momentum and 120-day clusters (공공데이터포털 prices start 2020-01-02)
+  // ~135 trading days back: 6-month sector momentum and 120-day clusters; days before 2020-01-02 come from KRX
   const wantLook = shiftDays(o.start, -(o.lookbackDays ?? 200));
-  const lookStart = keys.fsc && src !== "krx" && src !== "marcap" && wantLook < FSC_FIRST_DATE && o.start >= FSC_FIRST_DATE ? FSC_FIRST_DATE : wantLook;
+  const lookStart = src === "fsc" && wantLook < FSC_FIRST_DATE && o.start >= FSC_FIRST_DATE ? FSC_FIRST_DATE : wantLook;
   const pricesStage = async () => {
     // 2) prices for every weekday from the lookback start (holidays come back empty)
     const t1 = Date.now();

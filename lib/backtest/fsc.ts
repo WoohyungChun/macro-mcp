@@ -56,12 +56,12 @@ async function pace() {
 const inflight = new Map<string, Promise<{ KOSPI: DaySnap; KOSDAQ: DaySnap } | "empty">>();
 
 // Compact form for the persistent store (NaN -> null).
-type Packed = { c: string[]; n: string[]; cl: (number | null)[]; b: (number | null)[]; cp: (number | null)[]; o?: (number | null)[] };
-const pack = (d: DaySnap): Packed => {
+export type Packed = { c: string[]; n: string[]; cl: (number | null)[]; b: (number | null)[]; cp: (number | null)[]; o?: (number | null)[] };
+export const pack = (d: DaySnap): Packed => {
   const a = (x: Float64Array) => Array.from(x, (v) => (Number.isFinite(v) ? v : null));
   return { c: d.code, n: d.name, cl: a(d.close), b: a(d.base), cp: a(d.cap), ...(d.open ? { o: a(d.open) } : {}) };
 };
-const unpack = (p: Packed): DaySnap => {
+export const unpack = (p: Packed): DaySnap => {
   const a = (x: (number | null)[]) => Float64Array.from(x, (v) => (v === null ? NaN : v));
   return { code: p.c, name: p.n, close: a(p.cl), base: a(p.b), cap: a(p.cp), ...(p.o ? { open: a(p.o) } : {}) };
 };
