@@ -4,7 +4,7 @@ import { optionalFscKey, resolveDartKey, resolveEcosKey, resolveFredKey, resolve
 import { errorResult, mdTable, textResult } from "@/lib/http";
 import { mapLimit } from "@/lib/krx";
 import { runBacktest } from "@/lib/backtest/engine";
-import { isReopening } from "@/lib/backtest/reopen";
+import { isAdjustment, isReopening } from "@/lib/backtest/reopen";
 import { buildInput, macroCoverageNote, daySnap, sectorLabel, shiftDays, weekdays } from "@/lib/backtest/data";
 import { resetStoreStats, storeFlush, storeForget } from "@/lib/backtest/store";
 import { macroStoreNote, resetMacroStoreStats } from "@/lib/backtest/macrostore";
@@ -272,6 +272,7 @@ export function registerFundTools(server: McpServer) {
         const reopened: (string | number)[][] = [];
         for (const c of codes) {
           let prev: number | null = null;
+          let prevShares = NaN;
           let haltDays = 0;
           let sharesBefore = NaN; // on the last day of trading before the current halt
           for (const { d, row } of snaps) {
@@ -279,12 +280,14 @@ export function registerFundTools(server: McpServer) {
             if (!x || !(x.close > 0)) continue;
             if (prev !== null && d >= start && x.base > 0) {
               const ratio = x.base / prev;
-              if (Math.abs(ratio - 1) > 0.015 && ratio > 0.05 && ratio < 20 && isReopening({ ratio, base: x.base, open: x.open, haltDays, shares: x.shares / sharesBefore }))
+              const adjusted = isAdjustment(ratio, () => x.shares / prevShares);
+              if (adjusted && isReopening({ ratio, base: x.base, open: x.open, haltDays, shares: x.shares / sharesBefore }))
                 reopened.push([x.name, c, d, `${ratio > 1 ? "+" : ""}${Math.round((ratio - 1) * 1000) / 10}%`, won(prev), won(x.base)]);
-              else if (Math.abs(ratio - 1) > 0.015 && ratio > 0.05 && ratio < 20)
+              else if (adjusted)
                 hits.push([x.name, c, d, Math.round(ratio * 10000) / 10000, Math.round((1 / ratio) * 10000) / 10000, won(prev), won(x.base)]);
             }
             prev = x.close;
+            prevShares = x.shares;
             if (x.open === null) {
               if (!haltDays && !Number.isFinite(sharesBefore)) sharesBefore = x.shares;
               haltDays++;

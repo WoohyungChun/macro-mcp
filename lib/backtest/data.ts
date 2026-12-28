@@ -15,7 +15,7 @@ import { corpEvents, type EventStats } from "./events";
 
 import { marcapDay, marcapLastError, type DaySnap, type Market } from "./marcap";
 import { FSC_FIRST_DATE, fscDay, pack, unpack, type Packed } from "./fsc";
-import { isReopening } from "./reopen";
+import { isAdjustment, isReopening } from "./reopen";
 const KRX_HOSTS = ["https://data-dbg.krx.co.kr/svc/apis", "http://data-dbg.krx.co.kr/svc/apis"];
 const KRX_PATH: Record<Market, string> = { KOSPI: "/sto/stk_bydd_trd", KOSDAQ: "/sto/ksq_bydd_trd" };
 
@@ -678,11 +678,11 @@ async function buildInputInner(keys: { krx: string; dart: string; ecos: string; 
         if (next !== null) {
           const b = base[c][next];
           const ratio = b !== null ? b / (cl[t] as number) : 1;
-          if (Math.abs(ratio - 1) > 0.015 && ratio > 0.05 && ratio < 20) {
+          if (isAdjustment(ratio, () => sharesOn(c, next as number) / sharesOn(c, t))) {
             if (reopened(c, t, next, ratio)) reopenings.push({ name: stocks[c].name, date: dates[next], change: Math.round((ratio - 1) * 1000) / 10 });
             else {
               factor *= ratio;
-              if (dates[next] >= lookStart) corporateActions.push({ name: stocks[c].name, date: dates[next], ratio: Math.round(ratio * 1000) / 1000 });
+              if (dates[next] >= lookStart) corporateActions.push({ name: stocks[c].name, date: dates[next], ratio: Math.round(ratio * 10000) / 10000 });
             }
           }
         }
