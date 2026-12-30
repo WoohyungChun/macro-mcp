@@ -1,3 +1,4 @@
+import type { SectorCap } from "@/lib/backtest/caps";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { optionalFscKey, resolveDartKey, resolveEcosKey, resolveFredKey, resolveKrxKey } from "@/lib/context";
@@ -62,6 +63,7 @@ export function registerBacktestTools(server: McpServer) {
         sector_scheme: z.enum(["ksic", "krics"]).default("ksic").describe("Sector definition of the base run and its variants (sector score and 30% cap): ksic = DART industry code, 3 digits (the live fund's rule); krics = KRX industry group (KRICS level 2, from the KRX index site; membership on the end date and each universe date, dates before 2025-01-02 use 2025-01-02, stocks missing from the lists get the KRICS group most of their KSIC code belongs to)"),
         theme_test: z.boolean().default(false).describe("Also compare the sector momentum score by business theme (from each company's annual report '사업의 내용', the dictionary of business_themes; companies with no theme keep their KSIC 3-digit sector) with the current KSIC 3-digit rule, with the 30% cap by KSIC or by theme. Collect the reports first with business_themes"),
         theme_patch: z.string().optional().describe("JSON changes to the theme dictionary for theme_test, as in business_themes patch"),
+        cap_test: z.boolean().default(false).describe("Also compare sector caps: 30% of the whole fund with the excess left in cash (current rule) / 30% of the fund with the excess handed to the other picks / 35% of the invested part with the excess handed over / 35% of the invested part with the excess in cash; name cap 20% in all. Adds year-by-year returns, the average invested share and how large the biggest sector was within the invested part"),
         combo_test: z.boolean().default(false).describe("Also compare sector definitions used separately for the momentum score and for the 30% sector cap: KSIC 3-digit / KSIC 4-digit / KRICS group for momentum × KSIC 3-digit / KRICS group for the cap, plus how many sectors of each definition have 3+ stocks"),
         krics_test: z.boolean().default(false).describe("Also compare KSIC vs KRICS sector definitions: definition only (30% cap) and with the sector momentum score, plus how concentrated each run's picks were by its own sectors and by KRICS groups"),
         sector_mom_test: z.boolean().default(false).describe("Also test the DART-industry sector momentum score over lookback 1/3/6 months × top/bottom share 1/4 or 1/3 × points ±3/±5/±10 (the base run has no sector score)"),
@@ -75,7 +77,7 @@ export function registerBacktestTools(server: McpServer) {
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test, core_test, sector_test, sector_mom_test, sector_score, sector_scheme, krics_test, combo_test, theme_test, theme_patch, valuation_test, exec_test, fix_test, trend_test, sector_random, earn_test, scorecard: wantScore, daily_csv }) => {
+    async ({ start, end, universe_dates, kospi_n, kosdaq_n, variants, detail, krx_parallel, event_budget_sec, matrix, rebalance, trading, price_source, weighting_test, prelim_test, core_test, sector_test, sector_mom_test, sector_score, sector_scheme, krics_test, combo_test, theme_test, theme_patch, cap_test, valuation_test, exec_test, fix_test, trend_test, sector_random, earn_test, scorecard: wantScore, daily_csv }) => {
       try {
         resetStoreStats();
         storeForget();
@@ -527,6 +529,43 @@ export function registerBacktestTools(server: McpServer) {
               : []),
           ];
         }
+        let captest: string[] = [];
+        if (cap_test) {
+          const defs: [string, SectorCap | undefined][] = [
+            ["① 펀드 전체의 30%, 넘친 몫은 현금 (지금)", undefined],
+            ["② 펀드 전체의 30%, 넘친 몫은 다른 종목", { max: 0.3, basis: "nav", refill: true }],
+            ["③ 주식 부분의 35%, 넘친 몫은 다른 종목", { max: 0.35, basis: "stock", refill: true }],
+            ["④ 주식 부분의 35%, 넘친 몫은 현금", { max: 0.35, basis: "stock", refill: false }],
+          ];
+          const res = defs.map(([, c]) => runBacktest(input, { rebalance, sector: SEC, sectorCap: c, trackSec: true }));
+          const years = [...new Set(base.nav.map((x) => x.date.slice(0, 4)))];
+          const avg = (v: number[]) => (v.length ? v.reduce((a, b) => a + b, 0) / v.length : NaN);
+          const pc = (x: number) => (Number.isFinite(x) ? Math.round(x * 1000) / 10 : "-");
+          const rows = res.map((r, i) => {
+            const st = stats(r.nav.map((x) => x.nav));
+            const held = r.nav.filter((x) => x.nav - x.cash > 0);
+            const share = held.map((x) => (x.topSec ?? 0) / (x.nav - x.cash)); // largest sector within the invested part
+            const turnover = r.trades.reduce((s, t) => s + t.amount, 0) / avg(r.nav.map((x) => x.nav)) / (r.nav.length / 250);
+            return [defs[i][0], st.ret, st.mdd, st.vol, st.sharpe, pc(avg(r.nav.map((x) => 1 - x.cash / x.nav))), pc(avg(share)), pc(share.filter((x) => x > 0.4).length / share.length), Math.round(turnover * 100) / 100];
+          });
+          const yr = res.map((r, i) => [
+            defs[i][0],
+            ...years.map((y) => {
+              const a = r.nav.findIndex((x) => x.date.startsWith(y));
+              const seg = r.nav.filter((x) => x.date.startsWith(y)).map((x) => x.nav);
+              const st = stats([...(a > 0 ? [r.nav[a - 1].nav] : []), ...seg]);
+              return `${st.ret} / ${st.mdd} / ${st.sharpe}`;
+            }),
+          ]);
+          captest = [
+            `\n### 섹터 상한 비교 (리밸런싱 ${rebalance}, 손절 -15%, 종목 상한 20%)`,
+            mdTable(["상한", "수익률 %", "MDD %", "변동성 %", "샤프", "평균 주식 비중 %", "주식 부분에서 가장 큰 섹터 평균 %", "그 비중이 40%를 넘은 날 %", "회전율 (연, 매수+매도)"], rows),
+            "",
+            "해마다: 수익률 % / MDD % / 샤프",
+            mdTable(["상한", ...years], yr),
+            "섹터 = 그 실행의 섹터 분류(기본 KSIC 3자리). 상한은 리밸런싱 때만 맞추므로 손절이나 주가 변동으로 그 사이에는 넘을 수 있음. 뽑힌 섹터가 2개 이하면 35%를 지킬 수 없어 섹터끼리 똑같이 나누되 한 섹터가 펀드 전체의 35%를 넘지는 않음.",
+          ];
+        }
         let ctest: string[] = [];
         if (core_test) {
           const rows: (string | number)[][] = [];
@@ -672,6 +711,7 @@ export function registerBacktestTools(server: McpServer) {
         out.push(...ktest);
         out.push(...combo);
         out.push(...ttest);
+        out.push(...captest);
         out.push(...ctest);
         out.push(...ptest);
         out.push(...wtest);

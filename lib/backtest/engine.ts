@@ -2,6 +2,8 @@
 // gathers prices, financials, filings and macro series, and this file only
 // applies the fund's rules to them.
 
+import { cappedWeights, type SectorCap } from "./caps";
+
 export interface StockInfo {
   code: string;
   name: string;
@@ -105,6 +107,8 @@ export interface EngineOptions {
   stopPct?: number | null; // per-name stop below the average cost (default 0.15); null = no per-name stop
   navRule?: boolean; // NAV -10% from the peak halves every holding (default true)
   rebalance?: "week" | "month" | "quarter"; // how often the portfolio is rebuilt (default week)
+  sectorCap?: SectorCap; // replaces the live 30%-of-fund sector cap (comparison runs only)
+  trackSec?: boolean; // record the largest sector held on every day
   weighting?: "invvol" | "equal" | "score"; // inverse 20-day volatility (default), equal, or by total score
   diversify?: "corr" | "sector2" | "both";
   prelimFin?: boolean; // apply preliminary earnings to trailing-12-month income before the periodic report
@@ -167,6 +171,7 @@ export interface NavPoint {
   date: string;
   nav: number;
   cash: number;
+  topSec?: number; // value held in the largest sector (cap definition), only with trackSec
   n: number;
   kospi: number;
 }
@@ -702,6 +707,7 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
         inv[p.code] = Number.isFinite(sd) && sd > 0 ? 1 / sd : 0;
       }
     }
+    if (opts.sectorCap) return cappedWeights(inv, Object.fromEntries(Object.keys(inv).map((c) => [c, capOf(c, j, dates[j])])), exp, 0.2, opts.sectorCap);
     const s = Object.values(inv).reduce((a, b) => a + b, 0);
     const w: Record<string, number> = {};
     for (const c of Object.keys(inv)) w[c] = s > 0 ? (exp * inv[c]) / s : 0;
@@ -946,7 +952,12 @@ export function runBacktest(input: EngineInput, opts: EngineOptions = {}): Engin
       peak = N;
       navFired = true;
     }
-    navHist.push({ date: d, nav: Math.round(N), cash: Math.round(cash), n: pos.size, kospi: input.kospi[d] ?? NaN });
+    const bySec: Record<string, number> = {};
+    if (opts.trackSec) for (const [c, p] of pos) {
+      const k = capOf(c, i, d);
+      bySec[k] = (bySec[k] ?? 0) + p.shares * priceAt(c, i);
+    }
+    navHist.push({ date: d, nav: Math.round(N), cash: Math.round(cash), n: pos.size, kospi: input.kospi[d] ?? NaN, ...(opts.trackSec ? { topSec: Math.max(0, ...Object.values(bySec)) } : {}) });
   }
   const last = endIdx;
   return {
