@@ -32,6 +32,7 @@ https://<your-project>.vercel.app/api/mcp?ecos_key=ECOS_KEY&fred_key=FRED_KEY&kr
 | `kofia_market_funds` | 금융투자협회 신용공여 잔고(신용거래융자 등)·증시자금(투자자예탁금) 일별 추이, 공공데이터포털 키(fsc_key)에 별도 활용신청 필요 |
 | `macro_index_backtest` | 매크로 신호로 KOSPI 지수의 주식 비중을 조절한 장기 백테스트(1995년~). 펀드 규칙 기본값, 환율·경기선행지수·수출 감소·BAA10Y 신호 추가, 신호 하나씩 빼기 비교 (모의) |
 | `dart_events` | 기간 내 KOSPI·KOSDAQ 전체 공시를 받아 제외·점수·참고로 분류 (백테스트와 같은 규칙) |
+| `dividend_check` | 배당을 줄이지 않은 KOSPI 대형주 사전 점검: 해마다 해당 회사 수, 자료 누락률, 저변동 종목과의 겹침 (DART 사업보고서 배당 항목, 수익률은 계산하지 않음, 모의) |
 | `sector_momentum` | 섹터 모멘텀 점수 (DART 업종 기본, `scheme=krics`로 KRICS 산업그룹 비교) |
 | `krics_sectors` | KRX 증시전용 산업분류(KRICS) 조회: 종목별 섹터·산업그룹, 그룹별 종목, 그룹 크기 (키 불필요, 2025-01-02 이후) |
 | `macro_key_status` | 키 연결 확인 |
