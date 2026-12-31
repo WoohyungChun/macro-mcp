@@ -15,6 +15,7 @@ import { registerSignalTools } from "./signal-tools";
 import { registerThemeStudyTools } from "./theme-study-tools";
 import { registerMacroIndexTools } from "./macro-index-tools";
 import { registerKofiaTools } from "./kofia-tools";
+import { registerDividendTools } from "./dividend-tools";
 
 function registerStatusTool(server: McpServer) {
   server.registerTool(
@@ -57,4 +58,5 @@ export function registerAllTools(server: McpServer) {
   registerThemeStudyTools(server);
   registerMacroIndexTools(server);
   registerKofiaTools(server);
+  registerDividendTools(server);
 }
