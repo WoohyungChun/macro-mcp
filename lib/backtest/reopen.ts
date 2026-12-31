@@ -24,8 +24,12 @@ export function isReopening(x: Reopening): boolean {
 // Up to 20-fold the reference price is taken at its word. A larger one is accepted only when the share count moved by
 // the same multiple, so that a wrong price in the data is not taken for a split.
 // Seen in the data: 삼성전자 2018-05-04, 50 for 1 (2,650,000 -> 53,000).
-export function isAdjustment(ratio: number, shares: () => number): boolean {
+// Before 2018 (`old`) a reference price 20 or more times the last close is always a capital reduction, and one of 5% or
+// less a large split, sometimes with a spin-off on the same day (오리온 2017-07-07): the cases of 2000–2017 were listed and read. New shares given to creditors on the same day hide the reduction in the share
+// count, so that test cannot be used. Seen: KDS 2003-03-07 (145 -> 4,300), 기아특수강 2003-12-26 (635 -> 13,600).
+export function isAdjustment(ratio: number, shares: () => number, old = false): boolean {
   if (!(ratio > 0) || Math.abs(ratio - 1) <= 0.015) return false;
+  if (old && (ratio >= 20 || (ratio <= 0.05 && ratio > 0.005))) return true;
   if (ratio > 0.05 && ratio < 20) return true;
   return Math.abs(shares() * ratio - 1) < 0.2;
 }

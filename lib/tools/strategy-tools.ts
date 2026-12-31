@@ -78,6 +78,9 @@ Recipe:
   - top_n (with optional top_n_compare for other counts), per_sector_top, sector_max, weighting equal|invvol,
     rebalance week|month|quarter, tranches (staggered sleeves), market_filter, stop_pct, costs
   - max_date: refuse a period that reaches past this date (keeps a holdout period locked)
+Prices: from 2000-01-04 (start from 2001-04, so that signals have prices before them). Days before 2016-11 come from the
+public marcap dataset: KOSPI/KOSDAQ names as listed on each day, delisted ones included; the first call for a year reads and
+stores it, and may ask to be called again. quality and disclosure need a start of 2016-04-01 or later (DART data).
 Returns yearly statistics against KOSPI and the equal-weight universe, a holding-count comparison, month-end NAV
 (1억 start) and the rebalance log. One call should stay within about 5 years; split longer periods.
 Paper research only.`,
@@ -116,6 +119,8 @@ Paper research only.`,
         if (a.max_date && (a.end > a.max_date || (a.universe_dates ?? []).some((d) => d > a.max_date!)))
           return textResult(`요청 기간이 max_date(${a.max_date})를 넘습니다. 잠긴 기간은 계산하지 않습니다. end를 ${a.max_date} 이전으로 줄여 주세요.`);
         if (+a.end.slice(0, 4) - +a.start.slice(0, 4) > 5) return textResult("한 번에 5년 이내로 나눠서 요청해 주세요 (서버 시간 제한).");
+        if (a.start < "20160401" && a.signals.some((s) => s.name === "quality" || s.name === "disclosure"))
+          return textResult("quality와 disclosure는 DART 자료가 필요해 2016-04-01 이후 시작만 됩니다. 그 전은 주가만 쓰는 재료로 시험해 주세요.");
         resetStoreStats();
         storeForget();
         resetMacroStoreStats();
