@@ -13,7 +13,7 @@ import { corpCodes, dartCalls, dartJson, resetDartCalls, setDartStop } from "./d
 import { storeFlush, storeGet, storeSet } from "./store";
 import { corpEvents, type EventStats } from "./events";
 
-import { marcapDay, marcapLastError, type DaySnap, type Market } from "./marcap";
+import { MARCAP_BEFORE, marcapDay, marcapLastError, marcapOldDay, setMarcapStop, type DaySnap, type Market } from "./marcap";
 import { FSC_FIRST_DATE, fscDay, pack, unpack, type Packed } from "./fsc";
 import { isAdjustment, isReopening } from "./reopen";
 const KRX_HOSTS = ["https://data-dbg.krx.co.kr/svc/apis", "http://data-dbg.krx.co.kr/svc/apis"];
@@ -124,6 +124,7 @@ async function paceOld() {
 }
 export function krxOldDay(key: string, date: string, emptyRetries = 1): Promise<BothMarkets> {
   if (CLOSED.has(date) || isWeekend(date)) return Promise.resolve({ KOSPI: EMPTY, KOSDAQ: EMPTY });
+  if (date < MARCAP_BEFORE) return marcapOldDay(date);
   const hit = oldCache.get(date);
   if (hit) return Promise.resolve(hit);
   const busy = oldInflight.get(date);
@@ -152,8 +153,8 @@ export function krxOldDay(key: string, date: string, emptyRetries = 1): Promise<
 
 // ---------- price source
 //   auto   : 공공데이터포털 (fsc_key) for 2020-01-02 onward, KRX for earlier days (stored) and for recent days it has not published yet
-//            and for everything when no fsc_key is given
-//   fsc    : 공공데이터포털 only;  krx : KRX only;  marcap : the marcap GitHub dataset (no longer online)
+//            and for everything when no fsc_key is given; days before 2016-11-01 come from the marcap dataset (stored)
+//   fsc    : 공공데이터포털 only;  krx : KRX only;  marcap : the marcap GitHub dataset for every day
 export type PriceSource = "auto" | "fsc" | "krx" | "marcap";
 const srcCount = { fsc: 0, marcap: 0, krx: 0, holiday: 0 };
 const daysAgo = (d: string) => (Date.now() - Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8))) / 86400000;
@@ -171,8 +172,9 @@ export async function daySnap(keys: { krx: string; fsc?: string }, market: Marke
     }
   } else if (src === "auto" && date < FSC_FIRST_DATE) {
     const s = (await krxOldDay(keys.krx, date, emptyRetries))[market];
-    if (s.code.length) srcCount.krx++;
-    else srcCount.holiday++;
+    if (!s.code.length) srcCount.holiday++;
+    else if (date < MARCAP_BEFORE) srcCount.marcap++;
+    else srcCount.krx++;
     return s;
   } else if (src === "fsc") {
     throw new Error(keys.fsc ? `공공데이터포털 시세는 ${FSC_FIRST_DATE}부터 있습니다.` : "price_source=fsc에는 커넥터 URL의 fsc_key가 필요합니다.");
@@ -496,6 +498,17 @@ function holdcoReason(name: string): string | null {
   return null;
 }
 
+// Universe dates before the KRX store starts (2016-11): the names above are judged as of today, but several were
+// operating companies then, and listed closed-end funds of the early 2000s sit among the common stocks.
+const HOLDCO_SINCE: Record<string, string> = {
+  SK: "20070701", CJ: "20070901", LS: "20080701", 두산: "20090101", 코오롱: "20100101", 한미사이언스: "20100701",
+  삼성물산: "20150901", 효성: "20180601", 동원산업: "20221101",
+};
+const oldHoldco = (name: string, date: string) => (HOLDCO_SINCE[name] && date < HOLDCO_SINCE[name] ? null : holdcoReason(name));
+const OLD_FUND = /\d\s?호$|MF$|펀드|뮤추얼|채권$|기금$|^마이다스|^코크렙|^교보메리츠$/;
+const notCompany = (name: string, date: string) =>
+  date < MARCAP_BEFORE ? /스팩|리츠/.test(name.replace("메리츠", "")) || name === "맥쿼리인프라" || OLD_FUND.test(name) : /스팩|리츠|인프라/.test(name);
+
 // ---------- assemble
 export interface BuildOptions {
   start: string;
@@ -544,6 +557,7 @@ export async function buildInput(keys: { krx: string; dart: string; ecos: string
   try {
     return await buildInputInner(keys, o);
   } finally {
+    setMarcapStop(Infinity);
     setDartStop(Infinity); // other tools on this server instance (dart_events, ...) keep no limit
   }
 }
@@ -554,6 +568,7 @@ async function buildInputInner(keys: { krx: string; dart: string; ecos: string; 
   finSkipped = 0;
   // The server stops a tool run at about 230 s; stop asking DART at 165 s so what was fetched can be stored.
   setDartStop(t0 + (o.dartStopMs ?? 165000));
+  setMarcapStop(t0 + 110000); // the same for year files of old prices
   const src: PriceSource = o.priceSource ?? "auto";
   srcCount.fsc = srcCount.marcap = srcCount.krx = srcCount.holiday = 0;
   const timings: Record<string, number> = {};
@@ -567,28 +582,36 @@ async function buildInputInner(keys: { krx: string; dart: string; ecos: string; 
   let prev: string[] | null = null;
   for (const ud of o.universeDates) {
     const caps: Record<string, number> = {};
+    const nameOn: Record<string, string> = {};
     const pick = async (m: Market, topN: number) => {
       const s = await daySnap(keys, m, ud, src, 3);
       if (!s.code.length) throw new Error(`${ud}은 ${m} 거래일이 아닙니다. 유니버스 기준일을 거래일로 지정하세요.`);
       const idx = s.code
         .map((c, i) => i)
-        .filter((i) => /^[0-9A-Z]{5}0$/.test(s.code[i]) && !/스팩|리츠|인프라/.test(s.name[i]) && s.cap[i] > 0)
+        .filter((i) => /^[0-9A-Z]{5}0$/.test(s.code[i]) && !notCompany(s.name[i], ud) && s.cap[i] > 0)
         .sort((a, b) => s.cap[b] - s.cap[a])
         .slice(0, topN);
       for (const i of idx) stocks[s.code[i]] ??= { code: s.code[i], name: s.name[i], market: m, sector: "?" };
-      for (const i of idx) caps[s.code[i]] = s.cap[i];
+      for (const i of idx) {
+        caps[s.code[i]] = s.cap[i];
+        nameOn[s.code[i]] = s.name[i];
+      }
       return idx.map((i) => s.code[i]);
     };
     const codes = [...(await pick("KOSPI", o.kospiN)), ...(await pick("KOSDAQ", o.kosdaqN))];
     let hc = 0;
+    const old = ud < MARCAP_BEFORE;
+    const kept: string[] = [];
     for (const c of codes) {
-      const why = holdcoReason(stocks[c].name);
-      if (why) {
-        excluded[c] = why;
+      const why = old ? oldHoldco(nameOn[c], ud) : holdcoReason(stocks[c].name);
+      if (!why) kept.push(c);
+      else {
+        // before 2016-11 the exclusion holds for this universe date only (a company can become a holding company later)
+        if (!old) excluded[c] = why;
         hc++;
       }
     }
-    universes.push({ from: shiftDays(ud, 1), codes, caps, date: ud });
+    universes.push({ from: shiftDays(ud, 1), codes: old ? kept : codes, caps, date: ud });
     uniReport.push({
       date: ud,
       kospi: o.kospiN,
@@ -678,7 +701,7 @@ async function buildInputInner(keys: { krx: string; dart: string; ecos: string; 
         if (next !== null) {
           const b = base[c][next];
           const ratio = b !== null ? b / (cl[t] as number) : 1;
-          if (isAdjustment(ratio, () => sharesOn(c, next as number) / sharesOn(c, t))) {
+          if (isAdjustment(ratio, () => sharesOn(c, next as number) / sharesOn(c, t), dates[next] < "20180101")) {
             if (reopened(c, t, next, ratio)) reopenings.push({ name: stocks[c].name, date: dates[next], change: Math.round((ratio - 1) * 1000) / 10 });
             else {
               factor *= ratio;
@@ -791,7 +814,7 @@ async function buildInputInner(keys: { krx: string; dart: string; ecos: string; 
   const { macro, kospi, hikes, macroCoverage } = Mm;
   // Every day the KOSPI index traded must have KRX prices; otherwise the run would silently skip days.
   const have = new Set(dates);
-  const missingDays = Object.keys(kospi).filter((d) => d >= dates[0] && d <= o.end && !have.has(d));
+  const missingDays = Object.keys(kospi).filter((d) => d >= dates[0] && d <= o.end && !have.has(d) && !isWeekend(d)); // ECOS repeats the index on some Saturdays of 1999-2000
   if (missingDays.length)
     throw new Error(
       `KRX가 거래일 ${missingDays.length}일의 시세를 비워 보냈습니다(${missingDays.slice(0, 8).join(", ")}${missingDays.length > 8 ? " …" : ""}). KRX 쪽 일시 장애로 보입니다. 잠시 뒤 다시 실행하세요.`
