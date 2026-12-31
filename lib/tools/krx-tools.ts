@@ -3,7 +3,7 @@ import { z } from "zod";
 import { optionalFscKey, resolveKrxKey } from "@/lib/context";
 import { FSC_FIRST_DATE, fscDay } from "@/lib/backtest/fsc";
 import { krxOldDay } from "@/lib/backtest/data";
-import type { DaySnap } from "@/lib/backtest/marcap";
+import { MARCAP_BEFORE, type DaySnap } from "@/lib/backtest/marcap";
 import { storeFlush } from "@/lib/backtest/store";
 import { errorResult, mdTable, textResult } from "@/lib/http";
 import {
@@ -181,6 +181,7 @@ function weekdaysBetween(start: string, end: string): string[] {
 // The tools below read those days first and ask KRX only for days the store cannot give
 // (recent days not yet published there, or when no fsc_key is set).
 const ageDays = (d: string) => (Date.now() - Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8))) / 86400000;
+const oldSource = (d: string) => (d < MARCAP_BEFORE ? "marcap 공개 자료(원출처 한국거래소)" : "한국거래소 KRX Open API");
 type DayFrom = { from: "fsc" | "krxold"; snap: DaySnap } | { from: "krx"; rows: KrxRow[] } | { from: "holiday" };
 async function priceDay(krxKey: string, fscKey: string | undefined, market: KrxMarket, date: string, source: "auto" | "krx"): Promise<DayFrom> {
   if (source === "auto" && fscKey && date >= FSC_FIRST_DATE) {
@@ -216,7 +217,7 @@ export function registerKrxTools(server: McpServer) {
 (one row per trading day, one column per stock code). Meant for backtests and custom analysis.
 Past days come from the server's store of 공공데이터포털 daily prices (the same data fund_backtest uses) when
 fsc_key is set, so repeated requests cost no calls to KRX; days not stored yet are fetched once and stored.
-Days before 2020-01-02 come from KRX and are stored the same way.
+Days before 2020-01-02 come from KRX, those before 2016-11 (back to 2000-01-04) from the public marcap dataset, stored the same way.
 Recent days that 공공데이터포털 has not published yet (it publishes the next business day after 1 PM) come from KRX.
 Holidays (no data) are skipped; a blank cell means the stock had no trade or was not listed that day.
 Args:
@@ -293,7 +294,7 @@ Args:
         const note = missing.size ? `\n\n${market}에서 찾지 못한 코드: ${[...missing].join(", ")}` : "";
         const src = [
           fromFsc ? `공공데이터포털 금융위원회_주식시세정보 ${fromFsc}일 (서버 저장분 우선)` : "",
-          fromOld ? `한국거래소 KRX Open API ${fromOld}일 (2020년 이전, 서버 저장분 우선)` : "",
+          fromOld ? `${start < MARCAP_BEFORE ? oldSource(start) + (end >= MARCAP_BEFORE ? " · " + oldSource(end) : "") : oldSource(start)} ${fromOld}일 (2020년 이전, 서버 저장분 우선)` : "",
           fromKrx ? `한국거래소 KRX Open API ${fromKrx}일` : "",
         ]
           .filter(Boolean)
@@ -423,7 +424,7 @@ Args:
 Args:
   - market: KOSPI or KOSDAQ
   - sort: up | down | value | mktcap
-  - date (optional, YYYYMMDD): defaults to the latest published trading day
+  - date (optional, YYYYMMDD): defaults to the latest published trading day; back to 2000-01-04 for mktcap, up and down
   - limit (default 20, up to 400)
   - source (optional): auto (default) ranks a past day (older than about a week) by market cap or change from the
     server's stored 공공데이터포털 prices when fsc_key is set (no traded value there; sort=value always uses KRX); krx = KRX only
@@ -449,11 +450,12 @@ Args:
         const label = { up: "상승률 상위", down: "하락률 상위", value: "거래대금 상위", mktcap: "시가총액 상위" }[sort];
         // A past day ranked by market cap or change: the stored 공공데이터포털 day has everything needed
         // (it has no traded value, so sort=value always asks KRX).
-        if (date && sort !== "value" && source === "auto" && fscKey && date >= FSC_FIRST_DATE && ageDays(date) > 6) {
+        // Before 2020 the day comes from the same store as krx_daily_closes (KRX itself has nothing before 2010).
+        if (date && sort !== "value" && source === "auto" && (date < FSC_FIRST_DATE || (fscKey && ageDays(date) > 6))) {
           const day = await priceDay(key, fscKey, market, date, source);
           await storeFlush(15000).catch(() => undefined);
           if (day.from === "holiday") return textResult(`${market} ${date}: 데이터가 없습니다 (휴장일).`);
-          if (day.from === "fsc") {
+          if (day.from !== "krx") {
             const s = day.snap;
             const chg = (i: number) => (s.base[i] > 0 ? (s.close[i] / s.base[i] - 1) * 100 : NaN);
             const k = (i: number) => (sort === "up" ? chg(i) : sort === "down" ? -chg(i) : s.cap[i]);
@@ -466,9 +468,8 @@ Args:
               ["종목", "코드", "종가", "등락률", "거래대금", "시가총액"],
               order.map((i) => [s.name[i], s.code[i], won(s.close[i]), pct(chg(i), 2), "-", jo(s.cap[i])])
             );
-            return textResult(
-              `## ${market} ${label} (${date})\n\n${table}\n\n출처: 공공데이터포털 금융위원회_주식시세정보 (서버 저장분 우선, 거래대금 없음)`
-            );
+            const from = day.from === "fsc" ? "공공데이터포털 금융위원회_주식시세정보" : oldSource(date);
+            return textResult(`## ${market} ${label} (${date})\n\n${table}\n\n출처: ${from} (서버 저장분 우선, 거래대금 없음)`);
           }
         }
         const { date: d, rows } = await latestTradingDay(key, market, date);
